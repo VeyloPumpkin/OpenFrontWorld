@@ -48,6 +48,7 @@ This deployment starts with a fresh Neon account table. Existing local `.data/ac
 
 ## Run locally
 
+<<<<<<< HEAD
 Prerequisite: Node.js 20 or newer. PostgreSQL is optional for local play.
 
 1. Install dependencies: `npm install`
@@ -59,3 +60,10 @@ If port 3000 is already in use, choose another port before starting. In PowerShe
 Without `DATABASE_URL`, local accounts are saved in `.data/accounts.json` and a private session secret is created in `.data/session-secret`. The default owner setup key is `local-owner-setup` (enter it only when registering the username `Pumpkin`). Keep `.data` private; it contains account data. To use PostgreSQL locally instead, configure `DATABASE_URL`, `SESSION_SECRET`, and `OWNER_SETUP_KEY` as environment variables.
 
 For a production build, run `npm run build`. To serve that build, set `NODE_ENV=production` and the production variables above, then run `npm start`.
+=======
+Prerequisites: Node.js 20+ and a PostgreSQL database.
+
+1. Install dependencies: `npm install`
+2. Set `DATABASE_URL`, `SESSION_SECRET`, and `OWNER_SETUP_KEY` in your local environment.
+3. Start the development server: `npm run dev`
+>>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
