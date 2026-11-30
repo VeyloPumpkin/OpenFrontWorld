@@ -179,6 +179,7 @@ async function loadAccounts(db: Pool): Promise<Map<string, StoredAccount>> {
       is_admin BOOLEAN NOT NULL DEFAULT FALSE
     )
   `);
+  await db.query('CREATE UNIQUE INDEX IF NOT EXISTS game_accounts_single_owner ON game_accounts (is_admin) WHERE is_admin = TRUE');
   const { rows } = await db.query('SELECT * FROM game_accounts');
   const map = new Map<string, StoredAccount>();
   for (const row of rows) {
@@ -209,34 +210,20 @@ async function loadAccounts(db: Pool): Promise<Map<string, StoredAccount>> {
   return map;
 }
 
-async function saveAccounts(db: Pool, accounts: Map<string, StoredAccount>): Promise<void> {
-  const client = await db.connect();
-  try {
-    await client.query('BEGIN');
-    for (const a of accounts.values()) {
-      await client.query(
-        `INSERT INTO game_accounts
-          (id, username, username_lower, password_salt, password_hash, color, plutonium,
-           unlocked_colors, unlocked_items, challenges, created_at, is_admin)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12)
-         ON CONFLICT (id) DO UPDATE SET
-          username=EXCLUDED.username, username_lower=EXCLUDED.username_lower,
-          password_salt=EXCLUDED.password_salt, password_hash=EXCLUDED.password_hash,
-          color=EXCLUDED.color, plutonium=EXCLUDED.plutonium,
-          unlocked_colors=EXCLUDED.unlocked_colors, unlocked_items=EXCLUDED.unlocked_items,
-          challenges=EXCLUDED.challenges, is_admin=EXCLUDED.is_admin`,
-        [a.id, a.username, a.usernameLower, a.passwordSalt, a.passwordHash, a.color,
-         a.plutonium, JSON.stringify(a.unlockedColors), JSON.stringify(a.unlockedItems),
-         JSON.stringify(a.challenges), a.createdAt, a.isAdmin]
-      );
-    }
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
+async function saveAccount(db: Pool, a: StoredAccount): Promise<void> {
+  await db.query(
+    `INSERT INTO game_accounts
+      (id, username, username_lower, password_salt, password_hash, color, plutonium,
+       unlocked_colors, unlocked_items, challenges, created_at, is_admin)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12)
+     ON CONFLICT (id) DO UPDATE SET
+      color=EXCLUDED.color, plutonium=EXCLUDED.plutonium,
+      unlocked_colors=EXCLUDED.unlocked_colors, unlocked_items=EXCLUDED.unlocked_items,
+      challenges=EXCLUDED.challenges, is_admin=EXCLUDED.is_admin`,
+    [a.id, a.username, a.usernameLower, a.passwordSalt, a.passwordHash, a.color,
+     a.plutonium, JSON.stringify(a.unlockedColors), JSON.stringify(a.unlockedItems),
+     JSON.stringify(a.challenges), a.createdAt, a.isAdmin]
+  );
 }
 
 function clampWinPct(val: unknown): number {
@@ -327,9 +314,17 @@ async function startServer() {
       isAdmin: isOwnerCandidate,
     };
 
+    try {
+      await saveAccount(pool, account);
+    } catch (error: any) {
+      if (error?.code === '23505') {
+        res.status(409).json({ error: 'That username or owner account has already been claimed.' });
+        return;
+      }
+      throw error;
+    }
     accountsById.set(account.id, account);
     accountIdByUsername.set(account.usernameLower, account.id);
-    await saveAccounts(pool, accountsById);
 
     const token = signSessionToken(account.id);
     res.status(201).json({ token, account: toPublicAccount(account) });
@@ -391,7 +386,7 @@ async function startServer() {
       }
     }
 
-    await saveAccounts(pool, accountsById);
+    await saveAccount(pool, account);
     res.json({ account: toPublicAccount(account) });
   });
 
@@ -417,7 +412,7 @@ async function startServer() {
     }
     account.plutonium -= item.plutoniumCost;
     account.unlockedItems.push(item.id);
-    saveAccounts(accountsById);
+    await saveAccount(pool, account);
     res.json({ account: toPublicAccount(account) });
   });
 
@@ -435,7 +430,7 @@ async function startServer() {
     }
     if (account.unlockedColors.includes(colorHex)) {
       account.color = colorHex;
-      saveAccounts(accountsById);
+      await saveAccount(pool, account);
       res.json({ account: toPublicAccount(account) });
       return;
     }
@@ -446,7 +441,7 @@ async function startServer() {
     account.plutonium -= price;
     account.unlockedColors.push(colorHex);
     account.color = colorHex;
-    saveAccounts(accountsById);
+    await saveAccount(pool, account);
     res.json({ account: toPublicAccount(account) });
   });
 
@@ -472,7 +467,7 @@ async function startServer() {
     }
     ch.claimed = true;
     account.plutonium += ch.rewardPlutonium;
-    saveAccounts(accountsById);
+    await saveAccount(pool, account);
     res.json({ account: toPublicAccount(account) });
   });
 
@@ -519,7 +514,7 @@ async function startServer() {
 
     target.plutonium = Math.min(50_000_000, target.plutonium + plutonium);
     target.unlockedItems.push(...grantedItems);
-    saveAccounts(accountsById);
+    await saveAccount(pool, account);
 
     res.json({
       account: toPublicAccount(target),
@@ -542,7 +537,7 @@ async function startServer() {
     }
     const bounded = Math.min(8000, Math.floor(rawAmount));
     account.plutonium = Math.min(50_000_000, account.plutonium + bounded);
-    saveAccounts(accountsById);
+    await saveAccount(pool, account);
     res.json({ account: toPublicAccount(account), awarded: bounded });
   });
 
