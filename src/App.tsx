@@ -113,14 +113,14 @@ export default function App() {
   }, []);
 
   const handleRegister = useCallback(
-    async (username: string, password: string, color: string) => {
+    async (username: string, password: string, color: string, ownerSetupKey: string) => {
       setAuthLoading(true);
       setAuthError(null);
       try {
         const res = await fetch('/api/auth/register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, password, color }),
+          body: JSON.stringify({ username, password, color, ownerSetupKey }),
         });
         const data = await res.json();
         if (!res.ok) {
