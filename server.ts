@@ -514,7 +514,7 @@ async function startServer() {
 
     target.plutonium = Math.min(50_000_000, target.plutonium + plutonium);
     target.unlockedItems.push(...grantedItems);
-    await saveAccount(pool, account);
+    await saveAccount(pool, target);
 
     res.json({
       account: toPublicAccount(target),
