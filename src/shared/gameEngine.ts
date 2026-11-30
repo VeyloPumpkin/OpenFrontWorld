@@ -154,6 +154,7 @@ export class OpenFrontEngine {
   private tickDiffs: number[] = [];
   private tickEvents: EngineEvent[] = [];
   private airportCargoEma = new Map<number, number>();
+  private aiRetaliationCooldown = new Map<number, number>();
 
   constructor(world: DecodedWorldMap, config: GameConfig, humans: HumanSeed[]) {
     this.countryGrid = world.countryGrid;
@@ -399,7 +400,7 @@ export class OpenFrontEngine {
     p.labelY = landY;
     p.troops = 2400;
     p.maxTroops = 12000;
-    p.gold = 55000;
+    p.gold = 100000;
     this.humanSpawned.add(playerId);
 
     // If all human players have spawned, enter playing immediately!
@@ -552,7 +553,10 @@ export class OpenFrontEngine {
           const defender = this.players.get(targetOwner);
           if (defender && defender.isAlive) {
             defender.underAttackBy = attacker.name;
+            defender.underAttackById = attacker.id;
             defender.underAttackUntilTick = this.tick + 90;
+            defender.underAttackX = tx;
+            defender.underAttackY = ty;
           }
         }
         if (attacker.isHuman) {
@@ -610,7 +614,10 @@ export class OpenFrontEngine {
       const defender = this.players.get(targetOwner);
       if (defender && defender.isAlive) {
         defender.underAttackBy = attacker.name;
+        defender.underAttackById = attacker.id;
         defender.underAttackUntilTick = this.tick + 90;
+        defender.underAttackX = tx;
+        defender.underAttackY = ty;
       }
     }
 
@@ -876,6 +883,69 @@ export class OpenFrontEngine {
     return true;
   }
 
+  upgradeStructuresToLevel(playerId: number, type: StructureType, targetLevel: number): number {
+    const maxLevel = getStructureMaxLevel(type);
+    const target = Math.max(1, Math.min(maxLevel, Math.floor(targetLevel)));
+    if (target <= 1 || this.phase !== 'playing') return 0;
+
+    let upgraded = 0;
+    const owned = this.structures
+      .filter((structure) => structure.ownerId === playerId && structure.type === type)
+      .sort((a, b) => a.level - b.level || a.id - b.id);
+    for (const structure of owned) {
+      while (structure.level < target) {
+        if (!this.upgradeStructure(playerId, structure.id)) return upgraded;
+        upgraded++;
+      }
+    }
+    return upgraded;
+  }
+
+  spreadStructures(playerId: number, type: StructureType, maxPlacements = 24): number {
+    const maxCount = Math.max(1, Math.min(24, Math.floor(maxPlacements)));
+    if (this.phase !== 'playing' || !this.players.get(playerId)?.isAlive) return 0;
+
+    // Sample the owned territory on a coarse grid, then pick evenly spaced valid
+    // candidates. This keeps one-click placement quick even on the full world map.
+    const candidates: { x: number; y: number }[] = [];
+    const sampleStep = 12;
+    for (let y = 4; y < MAP_HEIGHT - 4; y += sampleStep) {
+      const row = y * MAP_WIDTH;
+      for (let x = 4; x < MAP_WIDTH - 4; x += sampleStep) {
+        if (this.ownerGrid[row + x] !== playerId || this.terrainGrid[row + x] === 0) continue;
+        if (type === 'port') {
+          let coastal = false;
+          for (let dy = -10; dy <= 10 && !coastal; dy += 2) {
+            for (let dx = -10; dx <= 10 && !coastal; dx += 2) {
+              const nx = x + dx;
+              const ny = y + dy;
+              if (nx >= 0 && nx < MAP_WIDTH && ny >= 0 && ny < MAP_HEIGHT && this.terrainGrid[ny * MAP_WIDTH + nx] === 0) {
+                coastal = true;
+              }
+            }
+          }
+          if (!coastal) continue;
+        }
+        candidates.push({ x, y });
+      }
+    }
+
+    if (candidates.length === 0) return 0;
+    const stride = Math.max(1, Math.floor(candidates.length / maxCount));
+    let placed = 0;
+    for (let i = 0; i < candidates.length && placed < maxCount; i += stride) {
+      const point = candidates[i];
+      const tooClose = this.structures.some(
+        (structure) => (structure.x - point.x) ** 2 + (structure.y - point.y) ** 2 < 28 ** 2
+      );
+      if (tooClose) continue;
+      const ok = this.buildOrLaunch(playerId, type, point.x, point.y);
+      if (ok) placed++;
+      else if (!this.config.infiniteGold) break;
+    }
+    return placed;
+  }
+
   private getOwnedCount(playerId: number, key: BuildOrWeaponKey): number {
     const p = this.players.get(playerId);
     if (!p) return 0;
@@ -946,6 +1016,53 @@ export class OpenFrontEngine {
   }
 
   private stepEconomy(dt: number): void {
+    const structureIncome = new Map<
+      number,
+      {
+        cityCapBonus: number;
+        cityGrowthBonus: number;
+        factoryPerDestination: number;
+        portIncome: number;
+        defenseLevelBonus: number;
+        airportIncome: number;
+      }
+    >();
+    const bonusesFor = (ownerId: number) => {
+      let bonuses = structureIncome.get(ownerId);
+      if (!bonuses) {
+        bonuses = {
+          cityCapBonus: 0,
+          cityGrowthBonus: 0,
+          factoryPerDestination: 0,
+          portIncome: 0,
+          defenseLevelBonus: 0,
+          airportIncome: 0,
+        };
+        structureIncome.set(ownerId, bonuses);
+      }
+      return bonuses;
+    };
+
+    // Aggregate once per structure instead of rescanning every structure for every player.
+    for (const structure of this.structures) {
+      const bonuses = bonusesFor(structure.ownerId);
+      if (structure.type === 'city') {
+        const level = Math.max(1, Math.min(50, structure.level || 1));
+        bonuses.cityCapBonus += Math.round(5000 + ((level - 1) / 49) * 645_000);
+        bonuses.cityGrowthBonus += 18 + (level - 1) * 6;
+      } else if (structure.type === 'factory') {
+        const level = Math.max(1, Math.min(10, structure.level || 1));
+        bonuses.factoryPerDestination += 130 * (1 + (level - 1) * 0.45);
+      } else if (structure.type === 'port') {
+        const level = Math.max(1, Math.min(10, structure.level || 1));
+        bonuses.portIncome += 320 * (1 + (level - 1) * 0.35);
+      } else if (structure.type === 'defense') {
+        bonuses.defenseLevelBonus += Math.max(0, structure.level - 1) * 0.18;
+      } else if (structure.type === 'airport') {
+        bonuses.airportIncome += 650 + Math.max(0, structure.level - 1) * 300;
+      }
+    }
+
     for (const p of this.players.values()) {
       if (!p.isAlive || p.tiles === 0) continue;
 
@@ -953,37 +1070,23 @@ export class OpenFrontEngine {
         ? 4500 + p.tiles * 8
         : 12000 + Math.max(0, p.tiles - 150) * 10;
 
-      let cityCapBonus = 0;
-      let cityGrowthBonus = 0;
-      let factoryIncome = 0;
-      let portIncome = 0;
+      const bonuses = structureIncome.get(p.id);
+      const cityCapBonus = bonuses?.cityCapBonus || 0;
+      const cityGrowthBonus = bonuses?.cityGrowthBonus || 0;
+      const portIncome = bonuses?.portIncome || 0;
+      const defenseLevelBonus = bonuses?.defenseLevelBonus || 0;
       const connectedRailDestinations = p.cityCount + p.portCount;
-
-      for (const s of this.structures) {
-        if (s.ownerId !== p.id) continue;
-        if (s.type === 'city') {
-          const lvl = Math.max(1, Math.min(50, s.level || 1));
-          cityCapBonus += Math.round(5000 + ((lvl - 1) / 49) * 645_000);
-          cityGrowthBonus += 18 + (lvl - 1) * 6;
-        } else if (s.type === 'factory') {
-          // A factory ONLY creates money via railroads to cities and ports!
-          if (connectedRailDestinations > 0) {
-            const lvl = Math.max(1, Math.min(10, s.level || 1));
-            const mult = 1 + (lvl - 1) * 0.45;
-            factoryIncome += connectedRailDestinations * 130 * mult;
-          }
-        } else if (s.type === 'port') {
-          const lvl = Math.max(1, Math.min(10, s.level || 1));
-          portIncome += 320 * (1 + (lvl - 1) * 0.35);
-        }
-      }
+      // A factory only creates income while it has a city or port rail destination.
+      const factoryIncome = connectedRailDestinations > 0
+        ? connectedRailDestinations * (bonuses?.factoryPerDestination || 0)
+        : 0;
 
       p.maxTroops = Math.round(baseMax + cityCapBonus);
 
       // Logistic / S-curve troop growth peaking around 45% capacity
       const ratio = p.troops / Math.max(1, p.maxTroops);
       const curveFactor = Math.max(0.25, 1.35 - Math.abs(ratio - 0.45) * 1.4);
-      const baseRate = (12 + Math.sqrt(p.tiles) * 1.85 + cityGrowthBonus) * curveFactor;
+      const baseRate = (18 + Math.sqrt(p.tiles) * 2.35 + cityGrowthBonus * 1.25) * curveFactor * 1.7;
       p.troopRate = Math.round(baseRate);
 
       if (this.config.infiniteTroops) {
@@ -996,12 +1099,12 @@ export class OpenFrontEngine {
       this.airportCargoEma.set(p.id, (this.airportCargoEma.get(p.id) || 0) * Math.max(0, 1 - dt * 0.14));
 
       const goldIncome =
-        80 +
-        p.tiles * 0.42 +
+        180 +
+        p.tiles * 0.65 +
         factoryIncome +
         portIncome +
-        p.airportCount * 650 +
-        (p.isHuman ? 220 : 0);
+        (bonuses?.airportIncome || 0) +
+        (p.isHuman ? 420 : 0);
       p.goldRate = Math.round(goldIncome + cargoBonusRate);
       if (this.config.infiniteGold) {
         p.gold = 999999999;
@@ -1011,7 +1114,8 @@ export class OpenFrontEngine {
 
       // Effective defense power metric for HUD readout
       p.defensePower = Math.round(
-        (p.troops * 0.14 + p.tiles * 0.35) * (1 + p.defensePostCount * 0.35)
+        (p.troops * 0.14 + p.tiles * 0.35) *
+        (1 + p.defensePostCount * 0.35 + defenseLevelBonus)
       );
     }
   }
@@ -1150,10 +1254,12 @@ export class OpenFrontEngine {
         if (!owner || !owner.isAlive) continue;
 
         let bestPt: { x: number; y: number } | null = null;
-        let bestD = 40 * 40;
+        const level = Math.max(1, Math.min(5, s.level || 1));
+        const range = 40 + (level - 1) * 6;
+        let bestD = range * range;
         for (let attempt = 0; attempt < 28; attempt++) {
           const ang = Math.random() * Math.PI * 2;
-          const r = 4 + Math.random() * 36;
+          const r = 4 + Math.random() * (range - 4);
           const tx = Math.round(s.x + Math.cos(ang) * r);
           const ty = Math.round(s.y + Math.sin(ang) * r);
           if (tx < 0 || tx >= MAP_WIDTH || ty < 0 || ty >= MAP_HEIGHT) continue;
@@ -1167,8 +1273,8 @@ export class OpenFrontEngine {
           }
         }
         if (bestPt) {
-          s.cooldown = 2.4;
-          this.applyBlast(s.ownerId, bestPt.x, bestPt.y, 9, 0.06, 'nuke');
+          s.cooldown = Math.max(1.3, 2.4 - (level - 1) * 0.2);
+          this.applyBlast(s.ownerId, bestPt.x, bestPt.y, 9 + (level - 1) * 1.5, 0.06 + (level - 1) * 0.012, 'nuke');
         } else {
           s.cooldown = 0.8;
         }
@@ -1214,7 +1320,7 @@ export class OpenFrontEngine {
         }
 
         if (dest) {
-          s.cooldown = 5.8;
+          s.cooldown = Math.max(3.8, 5.8 - (s.level - 1) * 0.35);
           this.aircraft.push({
             id: this.nextObjId++,
             type: 'cargo',
@@ -1238,7 +1344,10 @@ export class OpenFrontEngine {
 
   private stepAircraft(dt: number): void {
     // Fallback light world cargo traffic if few AI airports exist yet
-    if (this.tick % 140 === 0 && this.aircraft.filter((a) => a.type === 'cargo').length < 6) {
+    if (
+      this.tick % 140 === 0 &&
+      this.aircraft.filter((a) => a.type === 'cargo').length < 6
+    ) {
       const aliveStates = Array.from(this.players.values()).filter(
         (p) => p.isAlive && !p.isTribe && p.tiles > 120
       );
@@ -1434,6 +1543,15 @@ export class OpenFrontEngine {
 
   private stepMissiles(dt: number): void {
     const active: MissileFlight[] = [];
+    const siloLevelByOwner = new Map<number, number>();
+    for (const structure of this.structures) {
+      if (structure.type === 'silo') {
+        siloLevelByOwner.set(
+          structure.ownerId,
+          Math.max(siloLevelByOwner.get(structure.ownerId) || 1, structure.level || 1)
+        );
+      }
+    }
     for (const m of this.missiles) {
       const dist = Math.max(40, Math.hypot(m.targetX - m.startX, m.targetY - m.startY));
       const speed =
@@ -1444,7 +1562,8 @@ export class OpenFrontEngine {
           : m.type === 'hydrogen'
           ? 460
           : 500;
-      m.progress += (speed * dt) / dist;
+      const siloBoost = 1 + Math.max(0, (siloLevelByOwner.get(m.ownerId) || 1) - 1) * 0.06;
+      m.progress += (speed * siloBoost * dt) / dist;
 
       const curX = m.startX + (m.targetX - m.startX) * Math.min(1, m.progress);
       const curY = m.startY + (m.targetY - m.startY) * Math.min(1, m.progress);
@@ -1462,8 +1581,9 @@ export class OpenFrontEngine {
           ) {
             const sOwner = this.players.get(s.ownerId);
             if (sOwner && !sOwner.allies.includes(m.ownerId)) {
-              if (Math.hypot(s.x - curX, s.y - curY) < 55) {
-                s.cooldown = 8;
+              const level = Math.max(1, Math.min(5, s.level || 1));
+              if (Math.hypot(s.x - curX, s.y - curY) < 55 + (level - 1) * 9) {
+                s.cooldown = Math.max(4, 8 - (level - 1) * 0.8);
                 m.intercepted = true;
                 this.explosions.push({
                   id: this.nextObjId++,
@@ -1581,7 +1701,10 @@ export class OpenFrontEngine {
         v.troops = Math.round(v.troops * (1 - troopSurviveLossFrac));
         if (v.id !== attackerId) {
           v.underAttackBy = attackerEntity?.name || 'Strike';
+          v.underAttackById = attackerId;
           v.underAttackUntilTick = this.tick + 90;
+          v.underAttackX = Math.round(bx);
+          v.underAttackY = Math.round(by);
         }
         if (v.tiles <= 0 && v.isAlive) {
           v.isAlive = false;
@@ -1605,7 +1728,10 @@ export class OpenFrontEngine {
             const victim = this.players.get(s.ownerId);
             if (victim) {
               victim.underAttackBy = attackerEntity?.name || 'EMP';
+              victim.underAttackById = m.ownerId;
               victim.underAttackUntilTick = this.tick + 90;
+              victim.underAttackX = Math.round(m.targetX);
+              victim.underAttackY = Math.round(m.targetY);
             }
           }
         }
@@ -1730,7 +1856,7 @@ export class OpenFrontEngine {
                 (dp.disabledUntilTick || 0) <= this.tick &&
                 (dp.x - x) ** 2 + (dp.y - y) ** 2 <= 32 * 32
               ) {
-                pixelCost *= 2.4;
+                pixelCost *= 2.4 + Math.max(0, (dp.level || 1) - 1) * 0.22;
                 break;
               }
             }
@@ -1744,7 +1870,10 @@ export class OpenFrontEngine {
             // Deduct real-time battle casualties from defender & flag under-attack alert!
             defender.troops = Math.max(0, defender.troops - pixelCost * 0.72);
             defender.underAttackBy = attacker.name;
+            defender.underAttackById = attacker.id;
             defender.underAttackUntilTick = this.tick + 70;
+            defender.underAttackX = x;
+            defender.underAttackY = y;
             if (defender.tiles > 0) defender.tiles--;
             clashed = true;
 
@@ -1838,7 +1967,10 @@ export class OpenFrontEngine {
       if (p.id % 4 !== group) continue;
 
       const fillRatio = p.troops / Math.max(1, p.maxTroops);
-      if (fillRatio < (p.isTribe ? 0.28 : 0.24)) continue;
+      const underAttack = (p.underAttackUntilTick || 0) >= this.tick;
+      const invader = underAttack && p.underAttackById ? this.players.get(p.underAttackById) : null;
+      const canRetaliate = Boolean(invader?.isAlive && !p.allies.includes(invader.id));
+      if (fillRatio < (p.isTribe ? 0.28 : 0.24) && !canRetaliate) continue;
 
       const b = this.bbox.get(p.id);
       if (!b) continue;
@@ -1846,8 +1978,29 @@ export class OpenFrontEngine {
       // Sample pixels in bbox to find adjacent expansion target
       let neutralTarget: { x: number; y: number } | null = null;
       let weakEnemyTarget: { x: number; y: number; enemyId: number } | null = null;
+      let retaliationTarget: { x: number; y: number } | null = null;
 
-      for (let s = 0; s < 18; s++) {
+      // The recent invasion coordinate gives defenders a reliable local target,
+      // even when their full territory makes random border sampling unlikely.
+      if (canRetaliate && invader && Number.isFinite(p.underAttackX) && Number.isFinite(p.underAttackY)) {
+        const centerX = p.underAttackX as number;
+        const centerY = p.underAttackY as number;
+        let closestDistance = Infinity;
+        for (let y = Math.max(0, centerY - 48); y <= Math.min(MAP_HEIGHT - 1, centerY + 48); y += 4) {
+          const row = y * MAP_WIDTH;
+          for (let x = Math.max(0, centerX - 48); x <= Math.min(MAP_WIDTH - 1, centerX + 48); x += 4) {
+            const idx = row + x;
+            if (this.ownerGrid[idx] !== invader.id || this.terrainGrid[idx] === 0) continue;
+            const distance = (x - centerX) ** 2 + (y - centerY) ** 2;
+            if (distance < closestDistance) {
+              closestDistance = distance;
+              retaliationTarget = { x, y };
+            }
+          }
+        }
+      }
+
+      for (let s = 0; s < (canRetaliate ? 36 : 18); s++) {
         const rx: number = b.minX + Math.floor(Math.random() * (b.maxX - b.minX + 1));
         const ry: number = b.minY + Math.floor(Math.random() * (b.maxY - b.minY + 1));
         const idx = ry * MAP_WIDTH + rx;
@@ -1870,6 +2023,9 @@ export class OpenFrontEngine {
             break;
           } else if (no !== p.id && !p.allies.includes(no)) {
             const enemy = this.players.get(no);
+            if (!retaliationTarget && canRetaliate && enemy?.id === invader?.id) {
+              retaliationTarget = { x: nx, y: ny };
+            }
             if (
               enemy &&
               enemy.isAlive &&
@@ -1883,7 +2039,20 @@ export class OpenFrontEngine {
         if (neutralTarget) break;
       }
 
-      if (neutralTarget) {
+      if (
+        canRetaliate &&
+        retaliationTarget &&
+        fillRatio > 0.08 &&
+        this.tick >= (this.aiRetaliationCooldown.get(p.id) || 0)
+      ) {
+        const replyRatio = fillRatio > 0.35 ? 0.28 : 0.16;
+        if (this.launchAttack(p.id, retaliationTarget.x, retaliationTarget.y, replyRatio)) {
+          this.aiRetaliationCooldown.set(p.id, this.tick + 30);
+          continue;
+        }
+      }
+
+      if (neutralTarget && fillRatio >= (p.isTribe ? 0.28 : 0.24)) {
         this.launchAttack(p.id, neutralTarget.x, neutralTarget.y, p.isTribe ? 0.32 : 0.38);
       } else if (weakEnemyTarget && fillRatio > 0.52) {
         this.launchAttack(p.id, weakEnemyTarget.x, weakEnemyTarget.y, 0.42);
@@ -1974,14 +2143,16 @@ export class OpenFrontEngine {
     if (!target) return null;
 
     // Effective defense power in the clicked sector (respecting EMP disable)
-    const hasDefPost = this.structures.some(
-      (s) =>
-        s.ownerId === targetId &&
-        s.type === 'defense' &&
-        (s.disabledUntilTick || 0) <= this.tick &&
-        (s.x - tx) ** 2 + (s.y - ty) ** 2 <= 32 * 32
-    );
-    const effectiveDefense = Math.round(target.troops * (hasDefPost ? 1.8 : 1.0));
+    const bestPostLevel = this.structures.reduce((best, structure) => {
+      if (
+        structure.ownerId === targetId &&
+        structure.type === 'defense' &&
+        (structure.disabledUntilTick || 0) <= this.tick &&
+        (structure.x - tx) ** 2 + (structure.y - ty) ** 2 <= 32 * 32
+      ) return Math.max(best, structure.level || 1);
+      return best;
+    }, 0);
+    const effectiveDefense = Math.round(target.troops * (bestPostLevel > 0 ? 1.8 + (bestPostLevel - 1) * 0.14 : 1.0));
     const ratioPower = sendTroops / Math.max(1, sendTroops + effectiveDefense);
     const winChance = Math.max(4, Math.min(98, Math.round(ratioPower * 100)));
 

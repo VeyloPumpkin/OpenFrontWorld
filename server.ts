@@ -1,8 +1,10 @@
+import 'dotenv/config';
 import express from 'express';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { Pool } from 'pg';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -17,15 +19,37 @@ import {
   PartyState,
   ServerWsMessage,
   UserAccountProfile,
-  isAdminUsername,
 } from './src/shared/types';
 import { decodeWorldMapBinary, DecodedWorldMap } from './src/shared/worldBinary';
 import { HumanSeed, OpenFrontEngine } from './src/shared/gameEngine';
 
-const PORT = 3000;
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const ACCOUNT_DATA_DIR = path.resolve(process.cwd(), '.data');
-const ACCOUNT_FILE_PATH = path.resolve(ACCOUNT_DATA_DIR, 'accounts.json');
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const HOST = IS_PRODUCTION ? '0.0.0.0' : '127.0.0.1';
+const LOCAL_DATA_DIR = path.resolve('.data');
+const LOCAL_ACCOUNTS_PATH = path.join(LOCAL_DATA_DIR, 'accounts.json');
+const LOCAL_SECRET_PATH = path.join(LOCAL_DATA_DIR, 'session-secret');
+fs.mkdirSync(LOCAL_DATA_DIR, { recursive: true });
+
+function getLocalSessionSecret(): string {
+  try {
+    return fs.readFileSync(LOCAL_SECRET_PATH, 'utf8').trim();
+  } catch {
+    const secret = crypto.randomBytes(48).toString('hex');
+    fs.writeFileSync(LOCAL_SECRET_PATH, secret, { flag: 'wx' });
+    return secret;
+  }
+}
+
+const SESSION_SECRET = process.env.SESSION_SECRET || (!IS_PRODUCTION ? getLocalSessionSecret() : '');
+if (SESSION_SECRET.length === 0) throw new Error('SESSION_SECRET must be configured in production.');
+if (IS_PRODUCTION && !process.env.DATABASE_URL) throw new Error('DATABASE_URL must be configured in production.');
+if (!IS_PRODUCTION && !process.env.OWNER_SETUP_KEY) {
+  process.env.OWNER_SETUP_KEY = 'local-owner-setup';
+}
+const pool: Pool | null = process.env.DATABASE_URL
+  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 5 })
+  : null;
 
 const PREMIUM_COLOR_PRICES: Record<string, number> = {
   '#eab308': 2500,
@@ -48,6 +72,7 @@ interface StoredAccount {
   unlockedItems: ArmoryItemId[];
   challenges: DailyChallenge[];
   createdAt: string;
+  isAdmin: boolean;
 }
 
 const DEFAULT_SERVER_CHALLENGES: DailyChallenge[] = [
@@ -156,51 +181,88 @@ function toPublicAccount(a: StoredAccount): UserAccountProfile {
     unlockedColors: a.unlockedColors,
     unlockedItems: a.unlockedItems,
     challenges: a.challenges,
+    isAdmin: a.isAdmin,
   };
 }
 
-function loadAccounts(): Map<string, StoredAccount> {
-  const map = new Map<string, StoredAccount>();
-  try {
-    if (!fs.existsSync(ACCOUNT_FILE_PATH)) return map;
-    const raw = fs.readFileSync(ACCOUNT_FILE_PATH, 'utf8');
-    const arr = JSON.parse(raw) as (StoredAccount & { coins?: number })[];
-    if (Array.isArray(arr)) {
-      for (const a of arr) {
-        if (a && a.id && a.usernameLower) {
-          const migratedChallenges = Array.isArray(a.challenges)
-            ? a.challenges.map((ch: any, idx: number) => ({
-                id: String(ch.id || `c${idx + 1}`),
-                title: String(ch.title || DEFAULT_SERVER_CHALLENGES[idx]?.title || 'Challenge'),
-                progress: Number(ch.progress || 0),
-                target: Number(ch.target || DEFAULT_SERVER_CHALLENGES[idx]?.target || 1),
-                rewardPlutonium: Number(
-                  ch.rewardPlutonium ?? ch.rewardCoins ?? DEFAULT_SERVER_CHALLENGES[idx]?.rewardPlutonium ?? 1600
-                ),
-                claimed: Boolean(ch.claimed),
-              }))
-            : DEFAULT_SERVER_CHALLENGES.map((c) => ({ ...c }));
-          map.set(a.id, {
-            ...a,
-            plutonium: typeof a.plutonium === 'number' ? a.plutonium : Number(a.coins ?? 3000),
-            unlockedColors: Array.isArray(a.unlockedColors) ? a.unlockedColors : [],
-            unlockedItems: Array.isArray(a.unlockedItems) ? a.unlockedItems : [],
-            challenges: migratedChallenges,
-          });
-        }
-      }
+async function loadAccounts(db: Pool | null): Promise<Map<string, StoredAccount>> {
+  if (!db) {
+    try {
+      const stored = JSON.parse(fs.readFileSync(LOCAL_ACCOUNTS_PATH, 'utf8')) as StoredAccount[];
+      return new Map(stored.map((account) => [account.id, account]));
+    } catch (error: any) {
+      if (error?.code !== 'ENOENT') throw error;
+      return new Map();
     }
-  } catch (err) {
-    console.warn('Failed to load accounts file, starting empty:', err);
+  }
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS game_accounts (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      username_lower TEXT NOT NULL UNIQUE,
+      password_salt TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      color TEXT NOT NULL,
+      plutonium BIGINT NOT NULL DEFAULT 5000,
+      unlocked_colors JSONB NOT NULL DEFAULT '[]'::jsonb,
+      unlocked_items JSONB NOT NULL DEFAULT '[]'::jsonb,
+      challenges JSONB NOT NULL DEFAULT '[]'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      is_admin BOOLEAN NOT NULL DEFAULT FALSE
+    )
+  `);
+  await db.query('CREATE UNIQUE INDEX IF NOT EXISTS game_accounts_single_owner ON game_accounts (is_admin) WHERE is_admin = TRUE');
+  const { rows } = await db.query('SELECT * FROM game_accounts');
+  const map = new Map<string, StoredAccount>();
+  for (const row of rows) {
+    const rawChallenges = Array.isArray(row.challenges) ? row.challenges : [];
+    const challenges = rawChallenges.map((ch: any, idx: number) => ({
+      id: String(ch.id || `c${idx + 1}`),
+      title: String(ch.title || DEFAULT_SERVER_CHALLENGES[idx]?.title || 'Challenge'),
+      progress: Number(ch.progress || 0),
+      target: Number(ch.target || DEFAULT_SERVER_CHALLENGES[idx]?.target || 1),
+      rewardPlutonium: Number(ch.rewardPlutonium ?? ch.rewardCoins ?? DEFAULT_SERVER_CHALLENGES[idx]?.rewardPlutonium ?? 1600),
+      claimed: Boolean(ch.claimed),
+    }));
+    map.set(row.id, {
+      id: row.id,
+      username: row.username,
+      usernameLower: row.username_lower,
+      passwordSalt: row.password_salt,
+      passwordHash: row.password_hash,
+      color: row.color,
+      plutonium: Number(row.plutonium),
+      unlockedColors: Array.isArray(row.unlocked_colors) ? row.unlocked_colors : [],
+      unlockedItems: Array.isArray(row.unlocked_items) ? row.unlocked_items : [],
+      challenges: challenges.length ? challenges : DEFAULT_SERVER_CHALLENGES.map((c) => ({ ...c })),
+      createdAt: new Date(row.created_at).toISOString(),
+      isAdmin: Boolean(row.is_admin),
+    });
   }
   return map;
 }
 
-function saveAccounts(map: Map<string, StoredAccount>): void {
-  fs.mkdirSync(ACCOUNT_DATA_DIR, { recursive: true });
-  const tmpPath = path.resolve(ACCOUNT_DATA_DIR, 'accounts.tmp.json');
-  fs.writeFileSync(tmpPath, JSON.stringify(Array.from(map.values()), null, 2), 'utf8');
-  fs.renameSync(tmpPath, ACCOUNT_FILE_PATH);
+async function saveAccount(db: Pool | null, accounts: Map<string, StoredAccount>, a: StoredAccount): Promise<void> {
+  if (!db) {
+    accounts.set(a.id, a);
+    const tempPath = `${LOCAL_ACCOUNTS_PATH}.tmp`;
+    await fs.promises.writeFile(tempPath, JSON.stringify(Array.from(accounts.values()), null, 2), 'utf8');
+    await fs.promises.rename(tempPath, LOCAL_ACCOUNTS_PATH);
+    return;
+  }
+  await db.query(
+    `INSERT INTO game_accounts
+      (id, username, username_lower, password_salt, password_hash, color, plutonium,
+       unlocked_colors, unlocked_items, challenges, created_at, is_admin)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12)
+     ON CONFLICT (id) DO UPDATE SET
+      color=EXCLUDED.color, plutonium=EXCLUDED.plutonium,
+      unlocked_colors=EXCLUDED.unlocked_colors, unlocked_items=EXCLUDED.unlocked_items,
+      challenges=EXCLUDED.challenges, is_admin=EXCLUDED.is_admin`,
+    [a.id, a.username, a.usernameLower, a.passwordSalt, a.passwordHash, a.color,
+     a.plutonium, JSON.stringify(a.unlockedColors), JSON.stringify(a.unlockedItems),
+     JSON.stringify(a.challenges), a.createdAt, a.isAdmin]
+  );
 }
 
 function clampWinPct(val: unknown): number {
@@ -212,7 +274,11 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
 
-  const accountsById = loadAccounts();
+  const accountsById = await loadAccounts(pool);
+  if (!pool) {
+    console.log(`Using local JSON account storage (${LOCAL_ACCOUNTS_PATH})`);
+    console.log('Local owner setup key: local-owner-setup');
+  }
   const accountIdByUsername = new Map<string, string>();
   for (const a of accountsById.values()) {
     accountIdByUsername.set(a.usernameLower, a.id);
@@ -239,7 +305,7 @@ async function startServer() {
     res.json({ ok: true, mapWidth: worldMap.width, mapHeight: worldMap.height });
   });
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const password = req.body?.password;
     const requestedColor = req.body?.color;
@@ -255,6 +321,21 @@ async function startServer() {
       return;
     }
     const usernameLower = rawUser.toLowerCase();
+    const isOwnerCandidate = usernameLower === 'pumpkin';
+    if (isOwnerCandidate) {
+      const configuredKey = process.env.OWNER_SETUP_KEY || '';
+      const suppliedKey = typeof req.body?.ownerSetupKey === 'string' ? req.body.ownerSetupKey : '';
+      const expected = Buffer.from(configuredKey);
+      const supplied = Buffer.from(suppliedKey);
+      if (!configuredKey || expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) {
+        res.status(403).json({ error: 'The Pumpkin owner account requires the valid owner setup key.' });
+        return;
+      }
+      if (Array.from(accountsById.values()).some((a) => a.isAdmin)) {
+        res.status(409).json({ error: 'The owner account has already been claimed.' });
+        return;
+      }
+    }
     if (accountIdByUsername.has(usernameLower)) {
       res.status(409).json({ error: 'That username is already taken. Choose another username.' });
       return;
@@ -273,11 +354,20 @@ async function startServer() {
       unlockedItems: [],
       challenges: DEFAULT_SERVER_CHALLENGES.map((c) => ({ ...c })),
       createdAt: new Date().toISOString(),
+      isAdmin: isOwnerCandidate,
     };
 
+    try {
+      await saveAccount(pool, accountsById, account);
+    } catch (error: any) {
+      if (error?.code === '23505') {
+        res.status(409).json({ error: 'That username or owner account has already been claimed.' });
+        return;
+      }
+      throw error;
+    }
     accountsById.set(account.id, account);
     accountIdByUsername.set(account.usernameLower, account.id);
-    saveAccounts(accountsById);
 
     const token = signSessionToken(account.id);
     res.status(201).json({ token, account: toPublicAccount(account) });
@@ -312,7 +402,7 @@ async function startServer() {
     res.json({ account: toPublicAccount(account) });
   });
 
-  app.patch('/api/auth/profile', (req, res) => {
+  app.patch('/api/auth/profile', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
       res.status(401).json({ error: 'Not authenticated.' });
@@ -339,11 +429,11 @@ async function startServer() {
       }
     }
 
-    saveAccounts(accountsById);
+    await saveAccount(pool, accountsById, account);
     res.json({ account: toPublicAccount(account) });
   });
 
-  app.post('/api/shop/unlock', (req, res) => {
+  app.post('/api/shop/unlock', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
       res.status(401).json({ error: 'Not authenticated.' });
@@ -365,11 +455,11 @@ async function startServer() {
     }
     account.plutonium -= item.plutoniumCost;
     account.unlockedItems.push(item.id);
-    saveAccounts(accountsById);
+    await saveAccount(pool, accountsById, account);
     res.json({ account: toPublicAccount(account) });
   });
 
-  app.post('/api/shop/unlock-color', (req, res) => {
+  app.post('/api/shop/unlock-color', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
       res.status(401).json({ error: 'Not authenticated.' });
@@ -383,7 +473,7 @@ async function startServer() {
     }
     if (account.unlockedColors.includes(colorHex)) {
       account.color = colorHex;
-      saveAccounts(accountsById);
+      await saveAccount(pool, accountsById, account);
       res.json({ account: toPublicAccount(account) });
       return;
     }
@@ -394,11 +484,11 @@ async function startServer() {
     account.plutonium -= price;
     account.unlockedColors.push(colorHex);
     account.color = colorHex;
-    saveAccounts(accountsById);
+    await saveAccount(pool, accountsById, account);
     res.json({ account: toPublicAccount(account) });
   });
 
-  app.post('/api/challenges/claim', (req, res) => {
+  app.post('/api/challenges/claim', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
       res.status(401).json({ error: 'Not authenticated.' });
@@ -420,18 +510,18 @@ async function startServer() {
     }
     ch.claimed = true;
     account.plutonium += ch.rewardPlutonium;
-    saveAccounts(accountsById);
+    await saveAccount(pool, accountsById, account);
     res.json({ account: toPublicAccount(account) });
   });
 
   // Admin: permanently grant Plutonium and/or Armory shop items to an account by name
-  app.post('/api/admin/grant', (req, res) => {
+  app.post('/api/admin/grant', async (req, res) => {
     const admin = getAuthAccount(req);
     if (!admin) {
       res.status(401).json({ error: 'Not authenticated.' });
       return;
     }
-    if (!isAdminUsername(admin.username)) {
+    if (!admin.isAdmin) {
       res.status(403).json({ error: 'Admin access only.' });
       return;
     }
@@ -467,7 +557,7 @@ async function startServer() {
 
     target.plutonium = Math.min(50_000_000, target.plutonium + plutonium);
     target.unlockedItems.push(...grantedItems);
-    saveAccounts(accountsById);
+    await saveAccount(pool, accountsById, target);
 
     res.json({
       account: toPublicAccount(target),
@@ -477,7 +567,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/account/match-payout', (req, res) => {
+  app.post('/api/account/match-payout', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
       res.status(401).json({ error: 'Not authenticated.' });
@@ -490,7 +580,7 @@ async function startServer() {
     }
     const bounded = Math.min(8000, Math.floor(rawAmount));
     account.plutonium = Math.min(50_000_000, account.plutonium + bounded);
-    saveAccounts(accountsById);
+    await saveAccount(pool, accountsById, account);
     res.json({ account: toPublicAccount(account), awarded: bounded });
   });
 
@@ -963,6 +1053,29 @@ async function startServer() {
           }
           break;
         }
+        case 'game:upgrade_structures': {
+          if (!client.accountId || !client.matchCode) break;
+          const match = matches.get(client.matchCode);
+          const pid = match?.playerMap.get(clientId);
+          const types = ['city', 'factory', 'port', 'defense', 'sam', 'silo', 'artillery', 'airport'];
+          if (
+            match?.engine && pid && types.includes(msg.structureType) &&
+            typeof msg.targetLevel === 'number' && Number.isFinite(msg.targetLevel)
+          ) {
+            match.engine.upgradeStructuresToLevel(pid, msg.structureType, msg.targetLevel);
+          }
+          break;
+        }
+        case 'game:spread_structures': {
+          if (!client.accountId || !client.matchCode) break;
+          const match = matches.get(client.matchCode);
+          const pid = match?.playerMap.get(clientId);
+          const types = ['city', 'factory', 'port', 'defense', 'sam', 'silo', 'artillery', 'airport'];
+          if (match?.engine && pid && types.includes(msg.structureType)) {
+            match.engine.spreadStructures(pid, msg.structureType);
+          }
+          break;
+        }
         case 'game:ally': {
           if (!client.accountId || !client.matchCode) break;
           const match = matches.get(client.matchCode);
@@ -975,7 +1088,7 @@ async function startServer() {
         case 'admin:action': {
           if (!client.accountId || !client.matchCode) break;
           const acct = accountsById.get(client.accountId);
-          if (!acct || !isAdminUsername(acct.username)) break;
+          if (!acct || !acct.isAdmin) break;
           const match = matches.get(client.matchCode);
           if (!match || !match.engine) break;
           if (msg.config) {
@@ -1003,14 +1116,21 @@ async function startServer() {
     });
   } else {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: process.env.DISABLE_HMR === 'true'
+          ? false
+          : { port: Number(process.env.VITE_HMR_PORT) || PORT + 1 },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`OpenFront World server running on http://0.0.0.0:${PORT}`);
+  server.on('close', () => { if (pool) void pool.end(); });
+
+  server.listen(PORT, HOST, () => {
+    console.log(`OpenFront World server running on http://${HOST}:${PORT}`);
   });
 }
 

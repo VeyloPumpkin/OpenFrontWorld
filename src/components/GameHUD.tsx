@@ -24,6 +24,7 @@ import {
   Volume2,
   VolumeX,
   Zap,
+  X,
 } from 'lucide-react';
 import {
   ARMORY_CATALOG,
@@ -35,7 +36,11 @@ import {
   GameConfig,
   GameSnapshot,
   PlayerEntity,
+  StructureType,
   UserAccountProfile,
+  getStructureCost,
+  getStructureMaxLevel,
+  getStructureUpgradeCost,
   isAdminUsername,
 } from '../shared/types';
 import { ArmoryItemVectorIcon } from './ArmoryShopModal';
@@ -64,6 +69,8 @@ interface GameHUDProps {
   onZoomAction: (action: 'in' | 'out' | 'fit') => void;
   onStartNow: () => void;
   onToggleAlly: (targetId: number) => void;
+  onUpgradeStructures: (type: StructureType, targetLevel: number) => void;
+  onSpreadStructures: (type: StructureType) => void;
   onExitMatch: () => void;
   onPlayAgain?: () => void;
 }
@@ -149,11 +156,20 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onZoomAction,
   onStartNow,
   onToggleAlly,
+  onUpgradeStructures,
+  onSpreadStructures,
   onExitMatch,
   onPlayAgain,
 }) => {
-  const [leaderboardOpen, setLeaderboardOpen] = useState(true);
+  const [leaderboardOpen, setLeaderboardOpen] = useState(
+    () => typeof window === 'undefined' || window.innerWidth > 640
+  );
   const [arsenalOpen, setArsenalOpen] = useState(false);
+  const [structureManagerOpen, setStructureManagerOpen] = useState(false);
+  const [attackAlertDismissed, setAttackAlertDismissed] = useState(false);
+  const [spreadType, setSpreadType] = useState<StructureType>('defense');
+  const [upgradeType, setUpgradeType] = useState<StructureType>('city');
+  const [targetLevel, setTargetLevel] = useState(2);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
   const [adminCostMult, setAdminCostMult] = useState<number>(snapshot.config?.expansionCostMultiplier ?? 1.0);
   const [adminInfiniteTroops, setAdminInfiniteTroops] = useState<boolean>(Boolean(snapshot.config?.infiniteTroops));
@@ -205,6 +221,39 @@ export const GameHUD: React.FC<GameHUDProps> = ({
     .filter((p) => p.isAlive && p.tiles > 0)
     .slice(0, 8);
 
+  const placeableStructures = [...BUILD_CATALOG, ...unlockedArsenalItems].filter(
+    (item) => item.category === 'structure'
+  );
+  const upgradeableTypes: StructureType[] = [
+    'city', 'factory', 'port', 'defense', 'sam', 'silo', 'artillery', 'airport',
+  ];
+  const upgradeLevelCap = getStructureMaxLevel(upgradeType);
+  const selectedUpgradeLevel = Math.max(2, Math.min(upgradeLevelCap, targetLevel));
+  const ownedUpgradeStructures = snapshot.structures.filter(
+    (structure) => structure.ownerId === myPlayer?.id && structure.type === upgradeType
+  );
+  const upgradeCost = ownedUpgradeStructures.reduce((sum, structure) => {
+    let cost = 0;
+    for (let level = structure.level; level < selectedUpgradeLevel; level++) {
+      cost += getStructureUpgradeCost(upgradeType, level);
+    }
+    return sum + cost;
+  }, 0);
+  const maxUpgradeCost = ownedUpgradeStructures.reduce((sum, structure) => {
+    let cost = 0;
+    for (let level = structure.level; level < upgradeLevelCap; level++) {
+      cost += getStructureUpgradeCost(upgradeType, level);
+    }
+    return sum + cost;
+  }, 0);
+  const spreadCount = getOwnedCount(myPlayer, spreadType);
+  const spreadFirstCost = getStructureCost(
+    spreadType,
+    spreadCount,
+    snapshot.config?.expansionCostMultiplier ?? 1
+  );
+  const hasInfiniteGold = Boolean(snapshot.config?.infiniteGold);
+
   const winner = snapshot.winnerId
     ? snapshot.players.find((p) => p.id === snapshot.winnerId) || null
     : null;
@@ -216,12 +265,16 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       (myPlayer.underAttackUntilTick || 0) >= snapshot.tick
   );
 
+  useEffect(() => {
+    setAttackAlertDismissed(false);
+  }, [isUnderAttack, myPlayer?.underAttackById]);
+
   return (
-    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between">
+    <div className="game-hud pointer-events-none fixed inset-0 z-20 flex flex-col justify-between">
       {/* Top Bar: Left Controls, Center Spawn/Combat Ticker, Right Leaderboard */}
-      <div className="flex items-start justify-between gap-4 p-3">
+      <div className="game-hud-top flex items-start justify-between gap-4 p-3">
         {/* Top-Left Controls */}
-        <div className="pointer-events-auto flex flex-col gap-2">
+        <div className="game-hud-controls pointer-events-auto flex flex-col gap-2">
           <div className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#181b22]/92 p-1.5 backdrop-blur-md shadow-lg">
             <button
               onClick={onExitMatch}
@@ -262,7 +315,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             >
               {muted ? <VolumeX className="w-3.5 h-3.5 text-rose-400" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
             </button>
-            {isAdminUsername(account?.username) && (
+            {account?.isAdmin === true && (
               <>
                 <div className="h-4 w-px bg-white/10" />
                 <button
@@ -293,7 +346,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         </div>
 
         {/* Center Spawn Phase Prompt or Live Hover Battle Calculator */}
-        <div className="flex flex-col items-center gap-2">
+        <div className="game-hud-center flex flex-col items-center gap-2">
           {snapshot.phase === 'spawning' && (
             <div className="pointer-events-auto flex items-center gap-3 rounded-lg border border-amber-400/40 bg-[#1a1d24]/95 px-4 py-2.5 shadow-xl backdrop-blur-md">
               <div className="text-xs sm:text-sm font-semibold text-amber-100">
@@ -375,7 +428,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         </div>
 
         {/* Top-Right Live Leaderboard */}
-        <div className="pointer-events-auto w-[270px] rounded-lg border border-white/10 bg-[#171a21]/92 shadow-xl backdrop-blur-md overflow-hidden">
+        <div className="game-hud-leaderboard pointer-events-auto w-[270px] rounded-lg border border-white/10 bg-[#171a21]/92 shadow-xl backdrop-blur-md overflow-hidden">
           <button
             onClick={() => setLeaderboardOpen((v) => !v)}
             className="w-full flex items-center justify-between px-3 py-2 bg-white/[0.03] hover:bg-white/[0.06] transition-colors border-b border-white/10"
@@ -454,7 +507,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       </div>
 
       {/* Bottom OpenFront-Style HUD Bar (Matching Screenshot 1) */}
-      <div className="flex flex-col items-end gap-2 p-3">
+      <div className="game-hud-bottom flex flex-col items-end gap-2 p-3">
         {/* Arsenal Floating Dock above bottom-right (Unlocked Armory Items) */}
         {unlockedArsenalItems.length > 0 && snapshot.phase === 'playing' && (
           <div className="pointer-events-auto rounded-xl border border-white/15 bg-[#161921]/95 px-3 py-2 shadow-2xl backdrop-blur-md">
@@ -521,6 +574,103 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           </div>
         )}
 
+        {structureManagerOpen && (
+          <div className="pointer-events-none self-end w-[min(318px,calc(100vw-20px))] rounded-xl border border-white/15 bg-[#151a22]/94 p-2.5 shadow-2xl backdrop-blur-md">
+            <div className="mb-2 flex items-center justify-between border-b border-white/10 pb-1.5">
+              <div>
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-white">Structure Manager</div>
+                <div className="mt-0.5 text-[9px] text-slate-400">Bulk upgrades · territory spread</div>
+              </div>
+              <button onClick={() => setStructureManagerOpen(false)} className="pointer-events-auto rounded px-2 py-1 text-[10px] text-slate-400 hover:bg-white/10 hover:text-white">Close</button>
+            </div>
+
+            <section className="mb-2 rounded-lg border border-white/10 bg-white/[0.03] p-2">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-wide text-slate-200">Auto-spread · up to 24</div>
+                  <div className="text-[9px] text-slate-400">Across your territory</div>
+                </div>
+                <select
+                  value={spreadType}
+                  onChange={(event) => setSpreadType(event.target.value as StructureType)}
+                  className="pointer-events-auto max-w-32 rounded border border-white/15 bg-[#101318] px-1.5 py-1 text-[10px] text-white"
+                  aria-label="Structure type to spread"
+                >
+                  {placeableStructures.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}
+                </select>
+              </div>
+              <button
+                type="button"
+                title="Place up to 24, spaced across owned land. Click outside the panel to keep using the map."
+                disabled={snapshot.phase !== 'playing' || (!hasInfiniteGold && (myPlayer?.gold || 0) < spreadFirstCost)}
+                onClick={() => onSpreadStructures(spreadType)}
+                className="pointer-events-auto flex w-full items-center justify-between rounded-md border border-emerald-400/35 bg-emerald-600/15 px-2 py-1.5 text-[10px] font-bold text-emerald-100 transition hover:bg-emerald-600/25 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <span>Spread {placeableStructures.find((item) => item.key === spreadType)?.label || 'Structures'}</span>
+                <span className="font-mono-num text-emerald-300">from {formatCompact(spreadFirstCost)} gold</span>
+              </button>
+            </section>
+
+            <section className="rounded-lg border border-white/10 bg-white/[0.03] p-2">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-wide text-slate-200">Upgrade all · {ownedUpgradeStructures.length}</div>
+                  <div className="text-[9px] text-slate-400">Cost charged per level</div>
+                </div>
+                <select
+                  value={upgradeType}
+                  onChange={(event) => {
+                    const nextType = event.target.value as StructureType;
+                    setUpgradeType(nextType);
+                    setTargetLevel(Math.min(targetLevel, getStructureMaxLevel(nextType)));
+                  }}
+                  className="pointer-events-auto max-w-28 rounded border border-white/15 bg-[#101318] px-1.5 py-1 text-[10px] text-white"
+                  aria-label="Structure type to upgrade"
+                >
+                  {upgradeableTypes.map((type) => <option key={type} value={type}>{type[0].toUpperCase() + type.slice(1)}</option>)}
+                </select>
+              </div>
+              <div className="mb-2 flex items-center gap-2">
+                <label htmlFor="structure-target-level" className="text-[9px] font-semibold uppercase tracking-wide text-slate-400">To level</label>
+                <select
+                  id="structure-target-level"
+                  value={selectedUpgradeLevel}
+                  onChange={(event) => setTargetLevel(Number(event.target.value))}
+                  className="pointer-events-auto rounded border border-white/15 bg-[#101318] px-1.5 py-1 text-[10px] text-white"
+                >
+                  {Array.from({ length: Math.max(0, upgradeLevelCap - 1) }, (_, index) => index + 2).map((level) => <option key={level} value={level}>Level {level}</option>)}
+                </select>
+                <span className={`ml-auto text-[10px] font-mono-num ${hasInfiniteGold || upgradeCost <= (myPlayer?.gold || 0) ? 'text-amber-300' : 'text-rose-300'}`}>
+                  {formatCompact(upgradeCost)} gold
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  title={`Upgrade every ${upgradeType} to level ${selectedUpgradeLevel}`}
+                  disabled={snapshot.phase !== 'playing' || ownedUpgradeStructures.length === 0 || upgradeCost === 0 || (!hasInfiniteGold && upgradeCost > (myPlayer?.gold || 0))}
+                  onClick={() => onUpgradeStructures(upgradeType, selectedUpgradeLevel)}
+                  className="pointer-events-auto rounded-md border border-sky-400/40 bg-sky-500/15 px-2 py-1.5 text-[10px] font-bold text-sky-100 transition hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Upgrade to {selectedUpgradeLevel}
+                </button>
+                <button
+                  type="button"
+                  title={`Upgrade every ${upgradeType} to maximum level ${upgradeLevelCap}`}
+                  disabled={snapshot.phase !== 'playing' || ownedUpgradeStructures.length === 0 || maxUpgradeCost === 0 || (!hasInfiniteGold && maxUpgradeCost > (myPlayer?.gold || 0))}
+                  onClick={() => onUpgradeStructures(upgradeType, upgradeLevelCap)}
+                  className="pointer-events-auto rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-1.5 text-[10px] font-bold text-amber-100 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Max · {formatCompact(maxUpgradeCost)}
+                </button>
+              </div>
+              {!hasInfiniteGold && upgradeCost > (myPlayer?.gold || 0) && upgradeCost > 0 && (
+                <div className="mt-1.5 text-[10px] text-rose-300">Not enough gold to upgrade all selected structures.</div>
+              )}
+            </section>
+          </div>
+        )}
+
         {/* Structure & Weapon Guide Popover above bottom-right */}
         {arsenalOpen && (
           <div className="pointer-events-auto w-80 rounded-lg border border-white/12 bg-[#171a21]/95 p-3 shadow-2xl backdrop-blur-md">
@@ -581,38 +731,42 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         )}
 
         {/* Under Attack Hotbar Notice */}
-        {isUnderAttack && (
-          <div className="pointer-events-auto self-center lg:self-end flex flex-wrap items-center gap-3 rounded-lg border border-rose-500/70 bg-[#2a1219]/95 px-4 py-2 text-xs shadow-[0_8px_28px_rgba(225,29,72,0.35)] backdrop-blur-md">
-            <div className="flex items-center gap-2 text-rose-200 font-extrabold tracking-wide uppercase">
-              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-              <span>Under Attack{myPlayer?.underAttackBy ? ` by ${myPlayer.underAttackBy}` : ''}</span>
+        {isUnderAttack && !attackAlertDismissed && (
+          <div className="pointer-events-none self-center lg:self-end">
+            <div role="status" aria-live="polite" className="pointer-events-auto flex max-w-[min(340px,calc(100vw-16px))] items-center gap-2 rounded-lg border border-rose-400/40 bg-[#21171d]/95 px-2.5 py-1.5 text-[10px] shadow-lg backdrop-blur-md">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+              <span className="min-w-0 truncate font-bold uppercase tracking-wide text-rose-100">
+                Attacked{myPlayer?.underAttackBy ? ` by ${myPlayer.underAttackBy}` : ''}
+              </span>
+              <button
+                onClick={() => onSelectBuildTool('defense')}
+                disabled={(myPlayer?.gold || 0) < 50_000}
+                className="shrink-0 rounded border border-rose-300/25 bg-rose-500/15 px-2 py-1 font-bold text-rose-100 transition hover:bg-rose-500/30 disabled:opacity-40"
+                title="Select Defense Post, then place it on your territory"
+              >
+                Defend
+              </button>
+              <button
+                onClick={() => setAttackAlertDismissed(true)}
+                aria-label="Dismiss attack notice"
+                className="shrink-0 rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
-            <span className="text-slate-200">
-              Use your <strong className="text-white">Hotbar below</strong> (
-              <span className="font-mono-num text-amber-300 font-bold">[4] Defense Post</span> ·{' '}
-              <span className="font-mono-num text-sky-300 font-bold">[5] SAM</span> ·{' '}
-              <span className="font-mono-num text-emerald-300 font-bold">[1–0]</span>) to defend!
-            </span>
-            <button
-              onClick={() => onSelectBuildTool('defense')}
-              disabled={(myPlayer?.gold || 0) < 50_000}
-              className="rounded bg-rose-500 hover:bg-rose-400 disabled:bg-white/10 disabled:text-slate-400 px-2.5 py-1 text-[11px] font-extrabold text-white transition-colors whitespace-nowrap"
-            >
-              Build Defense [4]
-            </button>
           </div>
         )}
 
         {/* Main Bottom HUD Strip */}
         <div
-          className={`pointer-events-auto w-full rounded-xl border bg-[#171a21]/95 px-3 py-2 shadow-2xl backdrop-blur-md flex flex-wrap lg:flex-nowrap items-center justify-between gap-2.5 transition-colors ${
+          className={`game-hud-strip pointer-events-auto w-full rounded-2xl border px-2.5 py-2 shadow-2xl backdrop-blur-xl flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 transition-colors ${
             isUnderAttack
               ? 'border-rose-500/75 shadow-[0_0_24px_rgba(244,63,94,0.28)]'
               : 'border-white/12'
           }`}
         >
           {/* 1. Player Identity + World % */}
-          <div className="flex items-center gap-2.5 min-w-[140px] pr-2.5 border-r border-white/10">
+          <div className="flex shrink-0 items-center gap-2.5 min-w-[164px] rounded-xl border border-white/[0.07] bg-white/[0.035] px-2.5 py-1.5">
             <div
               className="w-5 h-5 rounded-sm shrink-0 border border-white/25"
               style={{ backgroundColor: myPlayer?.color || '#2563eb' }}
@@ -623,13 +777,12 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </div>
               <div className="text-[11px] font-mono-num text-slate-400 whitespace-nowrap">
                 {myPlayer ? `${myPlayer.pctOfWorld.toFixed(2)}% of world` : 'Observing'}
-                <span className="text-slate-500"> · {snapshot.winPercentage}%</span>
               </div>
             </div>
           </div>
 
           {/* 2. TROOPS Readout & Segmented Bar */}
-          <div className="flex flex-col min-w-[155px] pr-2.5 border-r border-white/10">
+          <div className="flex flex-col min-w-[155px] rounded-xl border border-white/[0.07] bg-white/[0.035] px-2.5 py-1.5">
             <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-slate-400">
               <span>TROOPS</span>
               <span className="font-mono-num text-amber-300">
@@ -659,7 +812,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           </div>
 
           {/* 3. ATTACK Ratio Selector + Live Troops Sent / Defense */}
-          <div className="flex flex-col pr-2.5 border-r border-white/10">
+          <div className="flex flex-col rounded-xl border border-amber-300/10 bg-amber-300/[0.035] px-2.5 py-1.5">
             <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-slate-400 mb-1">
               <span>ATTACK</span>
               <span className="font-mono-num text-amber-300 font-bold">
@@ -673,6 +826,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   <button
                     key={r}
                     onClick={() => onSelectAttackRatio(r)}
+                    aria-pressed={active}
                     className={`px-1.5 py-1 rounded text-xs font-mono-num font-bold transition-colors whitespace-nowrap ${
                       active
                         ? 'bg-amber-500/25 text-amber-300 border border-amber-400/70'
@@ -692,7 +846,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           </div>
 
           {/* 4. GOLD Readout */}
-          <div className="flex flex-col min-w-[92px] pr-2.5 border-r border-white/10">
+          <div className="flex flex-col min-w-[92px] rounded-xl border border-emerald-300/10 bg-emerald-300/[0.035] px-2.5 py-1.5">
             <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-slate-400">
               <span>GOLD</span>
               <span className="font-mono-num text-emerald-400">
@@ -705,27 +859,32 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           </div>
 
           {/* 5. Structures & Arsenal Hotbar (1-6, E, 7-0) */}
-          <div className="flex items-center gap-1 overflow-x-auto">
+          <div className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto px-0.5 py-0.5">
             {BUILD_CATALOG.map((item) => {
-              const canAfford = (myPlayer?.gold || 0) >= item.cost;
               const isSelected = activeBuildTool === item.key;
               const count = getOwnedCount(myPlayer, item.key);
+              const itemCost = item.category === 'structure'
+                ? getStructureCost(item.key, count, snapshot.config?.expansionCostMultiplier ?? 1)
+                : item.cost;
+              const canAfford = hasInfiniteGold || (myPlayer?.gold || 0) >= itemCost;
               const isAirport = item.key === 'airport';
               return (
                 <button
                   key={item.key}
                   onClick={() => onSelectBuildTool(isSelected ? null : item.key)}
-                  title={`${item.label} (${formatCompact(item.cost)}) — ${item.shortDesc}`}
-                  className={`relative flex flex-col items-center justify-between rounded-md px-1.5 py-1 min-w-[41px] h-[54px] border transition-colors shrink-0 ${
+                  aria-label={`${item.label}, ${formatCompact(itemCost)} gold${item.category === 'structure' ? `, ${count} owned` : ''}`}
+                  aria-pressed={isSelected}
+                  title={`${item.label} (${formatCompact(itemCost)} gold) — ${item.shortDesc}`}
+                  className={`relative flex flex-col items-center justify-between rounded-lg px-1.5 py-1 min-w-[46px] h-[52px] border transition-all duration-150 shrink-0 ${
                     isSelected
-                      ? 'bg-sky-500/25 border-sky-400 text-white shadow-[0_0_12px_rgba(56,189,248,0.28)]'
+                      ? 'bg-sky-400/20 border-sky-300/75 text-white shadow-[0_0_14px_rgba(56,189,248,0.22)] -translate-y-0.5'
                       : isUnderAttack && (item.key === 'defense' || item.key === 'sam')
-                      ? 'bg-rose-500/20 border-rose-400/80 text-white ring-1 ring-rose-400/60'
+                      ? 'bg-rose-500/12 border-rose-400/50 text-white hover:bg-rose-500/20'
                       : canAfford && isAirport
-                      ? 'bg-amber-500/12 border-amber-400/45 hover:bg-amber-500/22 text-amber-100'
+                      ? 'bg-amber-400/[0.06] border-amber-300/20 hover:border-amber-200/50 hover:bg-amber-400/10 text-amber-100'
                       : canAfford
-                      ? 'bg-white/[0.06] border-white/12 hover:bg-white/[0.14] text-slate-100'
-                      : 'bg-white/[0.02] border-white/5 text-slate-500'
+                      ? 'bg-white/[0.035] border-white/[0.08] hover:border-white/20 hover:bg-white/[0.09] text-slate-100'
+                      : 'bg-black/10 border-white/[0.045] hover:border-white/[0.12] text-slate-400'
                   }`}
                 >
                   <div className="w-full flex items-center justify-between text-[9px] font-mono-num text-slate-400 leading-none">
@@ -735,16 +894,26 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   <StructureIcon itemKey={item.key} />
                   <span
                     className={`text-[10px] font-mono-num font-bold leading-none ${
-                      canAfford ? (isAirport ? 'text-amber-300' : 'text-emerald-300') : 'text-rose-400/80'
+                      canAfford ? (isAirport ? 'text-amber-300' : 'text-emerald-300') : 'text-slate-500'
                     }`}
                   >
-                    {formatCompact(item.cost)}
+                    {formatCompact(itemCost)}
                   </span>
                 </button>
               );
             })}
 
             {/* Green SHOP / GUIDE Button */}
+            <button
+              onClick={() => setStructureManagerOpen((open) => !open)}
+              aria-expanded={structureManagerOpen}
+              className={`ml-0.5 flex h-[54px] shrink-0 flex-col items-center justify-center rounded-md border px-2.5 text-white transition-colors ${structureManagerOpen ? 'border-sky-300/60 bg-sky-600/70' : 'border-sky-400/35 bg-[#1e4d68] hover:bg-[#28698c]'}`}
+              title="Bulk upgrade and auto-spread structures"
+            >
+              <Building2 className="mb-0.5 h-4 w-4" />
+              <span className="text-[10px] font-bold tracking-wider">STRUCTURES</span>
+            </button>
+
             <button
               onClick={() => setArsenalOpen((v) => !v)}
               className="ml-0.5 flex flex-col items-center justify-center rounded-md bg-[#246b45] hover:bg-[#2c8254] border border-emerald-400/45 px-2.5 h-[54px] text-white transition-colors shrink-0"

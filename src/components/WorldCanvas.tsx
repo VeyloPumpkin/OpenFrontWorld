@@ -8,6 +8,7 @@ import {
 import { DecodedWorldMap } from '../shared/worldBinary';
 import { MAP_HEIGHT, MAP_WIDTH } from '../shared/worldCatalog';
 import {
+  drawAirportVisualPlane,
   drawBomberSprite,
   drawCargoPlaneSprite,
   drawCarrierSprite,
@@ -20,6 +21,8 @@ import {
   drawTransportSprite,
   drawWarshipSprite,
 } from './canvasTextures';
+
+const MAX_AIRPORT_PLANE_VISUALS = 10;
 
 interface WorldCanvasProps {
   worldMap: DecodedWorldMap | null;
@@ -82,6 +85,19 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
   const colorCacheRef = useRef<Map<number, { fill: number; border: number }>>(new Map());
   const aircraftTrailRef = useRef<Map<number, { x: number; y: number }[]>>(new Map());
   const lastShiftPlaceWorldRef = useRef<{ x: number; y: number } | null>(null);
+  const playerRenderCacheRef = useRef<{
+    players: PlayerEntity[];
+    myPlayerId: number;
+    byId: Map<number, PlayerEntity>;
+    labelOrder: PlayerEntity[];
+  } | null>(null);
+  const railroadRouteCacheRef = useRef<{
+    structures: StructureItem[];
+    count: number;
+    lastId: number;
+    factories: StructureItem[];
+    routes: Map<number, StructureItem[]>;
+  } | null>(null);
 
   // Smooth camera state
   const camRef = useRef({
@@ -468,8 +484,13 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       oCanvas.getContext('2d')!.putImageData(oImg, 0, 0);
     };
 
-    const render = () => {
+    let lastRenderTime = 0;
+    const render = (frameTime: number) => {
       rafId = requestAnimationFrame(render);
+      // Keep the canvas refresh at 60 fps on high-refresh displays. The server
+      // simulation runs independently, so rendering more often adds heat without detail.
+      if (frameTime - lastRenderTime < 1000 / 60) return;
+      lastRenderTime = frameTime;
       const canvas = canvasRef.current;
       const tCanvas = terrainCanvasRef.current;
       const oCanvas = overlayCanvasRef.current;
@@ -502,7 +523,8 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         }
       }
 
-      const dpr = window.devicePixelRatio || 1;
+      // Capping backing resolution avoids a large GPU memory spike on 3x/4x displays.
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const rect = canvas.getBoundingClientRect();
       const targetW = Math.max(1, Math.round(rect.width * dpr));
       const targetH = Math.max(1, Math.round(rect.height * dpr));
@@ -559,6 +581,55 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       const snap = snapshotRef.current;
       if (!snap) return;
 
+      let playerCache = playerRenderCacheRef.current;
+      if (playerCache?.players !== snap.players || playerCache.myPlayerId !== myIdRef.current) {
+        const byId = new Map<number, PlayerEntity>();
+        for (const player of snap.players) byId.set(player.id, player);
+        const labelOrder = [...snap.players].sort((a, b) => {
+          if (a.id === myIdRef.current) return -1;
+          if (b.id === myIdRef.current) return 1;
+          return b.tiles - a.tiles;
+        });
+        playerCache = { players: snap.players, myPlayerId: myIdRef.current, byId, labelOrder };
+        playerRenderCacheRef.current = playerCache;
+      }
+
+      const lastStructureId = snap.structures.at(-1)?.id ?? 0;
+      let railroadCache = railroadRouteCacheRef.current;
+      if (
+        railroadCache?.structures !== snap.structures ||
+        railroadCache.count !== snap.structures.length ||
+        railroadCache.lastId !== lastStructureId
+      ) {
+        const routes = new Map<number, StructureItem[]>();
+        const factories = snap.structures.filter((item) => item.type === 'factory');
+        const destinations: StructureItem[] = [];
+        for (const structure of snap.structures) {
+          if (structure.type === 'city' || structure.type === 'port') destinations.push(structure);
+        }
+        for (const factory of factories) {
+          const nearby: Array<{ item: StructureItem; distanceSq: number }> = [];
+          for (const item of destinations) {
+            if (item.ownerId === factory.ownerId) {
+              const dx = item.x - factory.x;
+              const dy = item.y - factory.y;
+              const distanceSq = dx * dx + dy * dy;
+              if (distanceSq <= 320 * 320) nearby.push({ item, distanceSq });
+            }
+          }
+          nearby.sort((a, b) => a.distanceSq - b.distanceSq);
+          routes.set(factory.id, nearby.slice(0, 4).map(({ item }) => item));
+        }
+        railroadCache = {
+          structures: snap.structures,
+          count: snap.structures.length,
+          lastId: lastStructureId,
+          factories,
+          routes,
+        };
+        railroadRouteCacheRef.current = railroadCache;
+      }
+
       const worldToScreen = (wx: number, wy: number) => ({
         sx: mapLeft + wx * c.zoom,
         sy: mapTop + wy * c.zoom,
@@ -578,20 +649,11 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       }
 
       // Draw Real Railroad Tracks Connecting Factories to Cities and Ports
-      const factories = snap.structures.filter((s) => s.type === 'factory');
+      const factories = railroadCache.factories;
       if (factories.length > 0) {
         for (const f of factories) {
           const { sx: fsx, sy: fsy } = worldToScreen(f.x, f.y);
-          const destinations = snap.structures.filter(
-            (other) =>
-              other.ownerId === f.ownerId &&
-              (other.type === 'city' || other.type === 'port') &&
-              Math.hypot(other.x - f.x, other.y - f.y) <= 320
-          );
-          destinations.sort(
-            (a, b) => (a.x - f.x) ** 2 + (a.y - f.y) ** 2 - ((b.x - f.x) ** 2 + (b.y - f.y) ** 2)
-          );
-          for (const dest of destinations.slice(0, 4)) {
+          for (const dest of railroadCache.routes.get(f.id) || []) {
             const { sx: dsx, sy: dsy } = worldToScreen(dest.x, dest.y);
             drawRailroadTrack(ctx, fsx, fsy, dsx, dsy);
           }
@@ -599,14 +661,35 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       }
 
       // Draw Structures with crisp tactical medallion textures & level badges
+      let airportVisualCount = 0;
       for (const s of snap.structures) {
         const { sx, sy } = worldToScreen(s.x, s.y);
         if (sx < -24 || sx > rect.width + 24 || sy < -24 || sy > rect.height + 24) continue;
-        const owner = snap.players.find((p) => p.id === s.ownerId);
+        if (isMainMenuBg && s.type === 'airport' && airportVisualCount >= MAX_AIRPORT_PLANE_VISUALS) continue;
+        const owner = playerCache!.byId.get(s.ownerId);
         const col = owner?.color || '#ffffff';
         const isDisabled = (s.disabledUntilTick || 0) > snap.tick;
         const iconR = Math.max(6.2, Math.min(12.2, 6.2 * Math.sqrt(c.zoom)));
         drawStructureBadge(ctx, sx, sy, iconR, s.type, col, isDisabled, timeSec, s.level || 1);
+
+        // Cosmetic airport traffic is capped independently of cargo planes,
+        // fighters, and bombers in the actual simulation.
+        if (s.type === 'airport') {
+          if (airportVisualCount < MAX_AIRPORT_PLANE_VISUALS) {
+            const phase = timeSec * 0.7 + s.id * 1.9;
+            const orbitX = sx + Math.cos(phase) * iconR * 1.05;
+            const orbitY = sy + Math.sin(phase) * iconR * 0.62;
+            drawAirportVisualPlane(
+              ctx,
+              orbitX,
+              orbitY,
+              phase + Math.PI / 2,
+              unitScale * 0.58,
+              col
+            );
+          }
+          airportVisualCount++;
+        }
 
         // Highlight selected structure
         if (selectedStructureRef.current && selectedStructureRef.current.id === s.id) {
@@ -626,7 +709,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       for (const ship of snap.ships) {
         const { sx, sy } = worldToScreen(ship.x, ship.y);
         if (sx < -36 || sx > rect.width + 36 || sy < -36 || sy > rect.height + 36) continue;
-        const owner = snap.players.find((p) => p.id === ship.ownerId);
+        const owner = playerCache!.byId.get(ship.ownerId);
         const col = owner?.color || '#ffffff';
 
         ctx.save();
@@ -679,7 +762,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
 
           const { sx, sy } = worldToScreen(ac.x, ac.y);
           if (sx < -40 || sx > rect.width + 40 || sy < -40 || sy > rect.height + 40) continue;
-          const owner = snap.players.find((p) => p.id === ac.ownerId);
+          const owner = playerCache!.byId.get(ac.ownerId);
           const ang = Math.atan2(ac.targetY - ac.y, ac.targetX - ac.x);
 
           // Faint contrail behind flying planes
@@ -830,17 +913,14 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       }
 
       // Draw Crisp Screen-Space Nation & Tribe Labels (with smart collision culling)
-      const placedBoxes: { x0: number; y0: number; x1: number; y1: number }[] = [];
-      const sortedForLabels: PlayerEntity[] = [...snap.players].sort((a, b) => {
-        if (a.id === myIdRef.current) return -1;
-        if (b.id === myIdRef.current) return 1;
-        return b.tiles - a.tiles;
-      });
+      if (!isMainMenuBg) {
+        const placedBoxes: { x0: number; y0: number; x1: number; y1: number }[] = [];
+        const sortedForLabels = playerCache.labelOrder;
 
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
 
-      for (const p of sortedForLabels) {
+        for (const p of sortedForLabels) {
         if (!p.isAlive || p.tiles === 0) continue;
         const { sx, sy } = worldToScreen(p.labelX, p.labelY);
         if (sx < -60 || sx > rect.width + 60 || sy < -30 || sy > rect.height + 30) continue;
@@ -889,7 +969,8 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         ctx.lineWidth = 2.5;
         ctx.strokeText(troopText, sx, sy + fontSize * 0.52);
         ctx.fillStyle = isMe ? '#fde047' : '#e2e8f0';
-        ctx.fillText(troopText, sx, sy + fontSize * 0.52);
+          ctx.fillText(troopText, sx, sy + fontSize * 0.52);
+        }
       }
 
       // Draw Hover Reticle / Build Blast Preview

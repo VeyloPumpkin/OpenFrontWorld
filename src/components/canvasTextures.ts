@@ -642,46 +642,94 @@ export function drawWarshipSprite(
   ctx.rotate(angle);
   ctx.scale(scale, scale);
 
-  // Wake
-  const r = Math.sin(timeSec * 5) * 0.6;
-  ctx.strokeStyle = 'rgba(224, 242, 254, 0.35)';
-  ctx.lineWidth = 1;
+  // Split, animated wake with a soft highlight down the center.
+  const r = Math.sin(timeSec * 4.2) * 0.8;
+  ctx.strokeStyle = 'rgba(186, 230, 253, 0.34)';
+  ctx.lineWidth = 1.15;
   ctx.beginPath();
-  ctx.moveTo(-8, -1.2);
-  ctx.lineTo(-15, -4.5 - r);
-  ctx.moveTo(-8, 1.2);
-  ctx.lineTo(-15, 4.5 + r);
+  ctx.moveTo(-7, -1.4);
+  ctx.quadraticCurveTo(-12, -2.2 - r, -18, -5.4 - r);
+  ctx.moveTo(-7, 1.4);
+  ctx.quadraticCurveTo(-12, 2.2 + r, -18, 5.4 + r);
+  ctx.moveTo(-7, 0);
+  ctx.lineTo(-15, 0);
   ctx.stroke();
 
-  // Hull
-  ctx.fillStyle = '#475569';
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 1.3;
+  // Hull shadow, armor plating and colored waterline make the silhouette
+  // readable against both ocean and land without relying on a flat outline.
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.48)';
   ctx.beginPath();
-  ctx.moveTo(10.5, 0);
-  ctx.lineTo(4.2, -3.1);
-  ctx.lineTo(-7.8, -2.8);
-  ctx.lineTo(-9.0, 0);
-  ctx.lineTo(-7.8, 2.8);
-  ctx.lineTo(4.2, 3.1);
+  ctx.moveTo(12.5, 0);
+  ctx.lineTo(5.7, -4.0);
+  ctx.lineTo(-8.3, -3.5);
+  ctx.lineTo(-10.5, 0);
+  ctx.lineTo(-8.3, 3.5);
+  ctx.lineTo(5.7, 4.0);
+  ctx.closePath();
+  ctx.fill();
+
+  const hullGradient = ctx.createLinearGradient(0, -3.5, 0, 3.5);
+  hullGradient.addColorStop(0, '#94a3b8');
+  hullGradient.addColorStop(0.42, '#475569');
+  hullGradient.addColorStop(1, '#1e293b');
+  ctx.fillStyle = hullGradient;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  ctx.moveTo(11.5, 0);
+  ctx.lineTo(5.1, -3.5);
+  ctx.lineTo(-7.7, -3.0);
+  ctx.lineTo(-9.3, 0);
+  ctx.lineTo(-7.7, 3.0);
+  ctx.lineTo(5.1, 3.5);
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
 
-  // Bridge superstructure + fore turret
-  ctx.fillStyle = '#cbd5e1';
-  ctx.fillRect(-1.8, -1.7, 4.2, 3.4);
-  ctx.fillStyle = color;
-  ctx.fillRect(-6.4, -0.9, 2.8, 1.8);
-  ctx.fillStyle = '#f8fafc';
+  // Armor stripe and deck markings.
+  ctx.strokeStyle = 'rgba(226, 232, 240, 0.68)';
+  ctx.lineWidth = 0.6;
   ctx.beginPath();
-  ctx.arc(5.2, 0, 1.3, 0, Math.PI * 2);
+  ctx.moveTo(-6.4, -2.25);
+  ctx.lineTo(4.3, -2.25);
+  ctx.moveTo(-6.4, 2.25);
+  ctx.lineTo(4.3, 2.25);
+  ctx.stroke();
+
+  // Bridge superstructure with windows and rear gun mount.
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(-2.5, -2.0, 5.6, 4.0);
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 0.7;
+  ctx.strokeRect(-2.5, -2.0, 5.6, 4.0);
+  ctx.fillStyle = '#bae6fd';
+  ctx.fillRect(-1.5, -1.25, 2.8, 0.8);
+  ctx.fillRect(-1.5, 0.45, 2.8, 0.8);
+  ctx.fillStyle = color;
+  ctx.fillRect(-6.8, -1.3, 2.1, 2.6);
+
+  // Bow turret and barrel.
+  ctx.fillStyle = '#e2e8f0';
+  ctx.beginPath();
+  ctx.arc(5.8, 0, 1.35, 0, Math.PI * 2);
   ctx.fill();
   ctx.strokeStyle = '#f8fafc';
-  ctx.lineWidth = 1.0;
+  ctx.lineWidth = 1.25;
   ctx.beginPath();
-  ctx.moveTo(5.2, 0);
-  ctx.lineTo(8.0, 0);
+  ctx.moveTo(5.8, 0);
+  ctx.lineTo(9.2, 0);
+  ctx.moveTo(-6.1, 0);
+  ctx.lineTo(-8.0, 0);
+  ctx.stroke();
+
+  // Radar mast gives the top-down model a distinctive naval silhouette.
+  ctx.strokeStyle = 'rgba(248, 250, 252, 0.82)';
+  ctx.lineWidth = 0.65;
+  ctx.beginPath();
+  ctx.moveTo(0.1, 0);
+  ctx.lineTo(0.1, -3.1);
+  ctx.moveTo(-1.6, -3.1);
+  ctx.lineTo(1.8, -3.1);
   ctx.stroke();
 
   ctx.restore();
@@ -728,6 +776,53 @@ export function drawTransportSprite(
   ctx.fillStyle = 'rgba(255,255,255,0.45)';
   ctx.fillRect(-3.2, -1.5, 5.5, 3.0);
 
+  ctx.restore();
+}
+
+/** Small cosmetic aircraft circling an airport; rendered separately from game units. */
+export function drawAirportVisualPlane(
+  ctx: CanvasRenderingContext2D,
+  sx: number,
+  sy: number,
+  angle: number,
+  scale: number,
+  color: string
+): void {
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate(angle);
+  ctx.scale(scale, scale);
+
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.45)';
+  ctx.beginPath();
+  ctx.ellipse(0, 1.2, 7.8, 2.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#e2e8f0';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.moveTo(8.5, 0);
+  ctx.lineTo(2.5, -1.1);
+  ctx.lineTo(0, -4.8);
+  ctx.lineTo(-1.5, -4.8);
+  ctx.lineTo(-1.0, -1.1);
+  ctx.lineTo(-5.8, -1.8);
+  ctx.lineTo(-7.5, -3.0);
+  ctx.lineTo(-8.2, -2.7);
+  ctx.lineTo(-7.4, 0);
+  ctx.lineTo(-8.2, 2.7);
+  ctx.lineTo(-7.5, 3.0);
+  ctx.lineTo(-5.8, 1.8);
+  ctx.lineTo(-1.0, 1.1);
+  ctx.lineTo(-1.5, 4.8);
+  ctx.lineTo(0, 4.8);
+  ctx.lineTo(2.5, 1.1);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = color;
+  ctx.fillRect(-4.2, -0.65, 6.6, 1.3);
   ctx.restore();
 }
 

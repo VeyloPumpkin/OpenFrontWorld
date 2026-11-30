@@ -36,7 +36,7 @@ interface MainMenuProps {
   account: UserAccountProfile | null;
   authError: string | null;
   authLoading: boolean;
-  onRegister: (username: string, password: string, color: string) => Promise<void>;
+  onRegister: (username: string, password: string, color: string, ownerSetupKey: string) => Promise<void>;
   onLogin: (username: string, password: string) => Promise<void>;
   onLogout: () => void;
   playerColor: string;
@@ -56,8 +56,11 @@ interface MainMenuProps {
   wsConnected: boolean;
   wsError: string | null;
   muted: boolean;
+  soundVolume: number;
+  onChangeSoundVolume: (volume: number) => void;
   onToggleMute: () => void;
   onPlaySolo: (config: GameConfig) => void;
+  onPlayGuest: (username: string, config: GameConfig) => void;
   onCreateParty: () => void;
   onJoinParty: (code: string) => void;
   onLeaveParty: () => void;
@@ -70,6 +73,17 @@ interface MainMenuProps {
 }
 
 type ActiveModal = 'none' | 'party' | 'invite' | 'private_setup' | 'shop' | 'rewards' | 'settings';
+
+const DailyChallengeCountdown: React.FC = () => {
+  const [countdown, setCountdown] = useState<string>(() => formatUtcCountdown());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setCountdown(formatUtcCountdown()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  return <span className="text-[11px] font-mono-num font-bold text-slate-300">NEW IN {countdown}</span>;
+};
 
 function formatUtcCountdown(): string {
   const now = new Date();
@@ -170,8 +184,11 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   wsConnected,
   wsError,
   muted,
+  soundVolume,
+  onChangeSoundVolume,
   onToggleMute,
   onPlaySolo,
+  onPlayGuest,
   onCreateParty,
   onJoinParty,
   onLeaveParty,
@@ -185,14 +202,17 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const [modal, setModal] = useState<ActiveModal>('none');
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [copiedText, setCopiedText] = useState<string | null>(null);
-  const [countdown, setCountdown] = useState<string>(() => formatUtcCountdown());
 
   // Account creation / sign-in state
-  const [authTab, setAuthTab] = useState<'register' | 'login'>('register');
+  const [authTab, setAuthTab] = useState<'register' | 'login'>('login');
   const [authUsername, setAuthUsername] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [authConfirmPassword, setAuthConfirmPassword] = useState('');
+  const [ownerSetupKey, setOwnerSetupKey] = useState('');
   const [authLocalError, setAuthLocalError] = useState<string | null>(null);
+  const [showAccountForm, setShowAccountForm] = useState(false);
+  const [guestUsername, setGuestUsername] = useState('Commander');
+  const [guestError, setGuestError] = useState<string | null>(null);
 
   // Solo / Host config state (Win percentage strictly 75%..99%)
   const [winPct, setWinPct] = useState<number>(80);
@@ -218,16 +238,22 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         setAuthLocalError('Passwords do not match.');
         return;
       }
-      await onRegister(uname, authPassword, playerColor);
+      await onRegister(uname, authPassword, playerColor, ownerSetupKey);
     } else {
       await onLogin(uname, authPassword);
     }
   };
 
-  useEffect(() => {
-    const t = window.setInterval(() => setCountdown(formatUtcCountdown()), 1000);
-    return () => clearInterval(t);
-  }, []);
+  const handleGuestSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const username = guestUsername.trim();
+    if (!/^[a-zA-Z0-9_]{3,20}$/.test(username)) {
+      setGuestError('Use 3–20 letters, numbers, or underscores.');
+      return;
+    }
+    setGuestError(null);
+    onPlayGuest(username, buildConfig(false));
+  };
 
   useEffect(() => {
     if (!account && modal !== 'none' && modal !== 'settings') {
@@ -276,7 +302,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const allAvailableColors = Array.from(new Set([...PLAYER_COLOR_PALETTE.slice(0, 8), ...unlockedColors]));
 
   return (
-    <div className="fixed inset-0 z-30 flex flex-col justify-between p-4 sm:p-6 pointer-events-none">
+    <div className="menu-shell fixed inset-0 z-30 flex flex-col justify-between p-4 sm:p-6 pointer-events-none">
       {/* Top Row: Left Daily Challenges + Center Main Panel */}
       <div className="flex flex-col lg:flex-row items-center lg:items-start justify-between gap-5 flex-1 min-h-0">
         {/* Top-Left Column: Daily Challenges (Matching Screenshot 2) + Active Party Box */}
@@ -286,9 +312,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               <span className="text-[13px] font-extrabold tracking-wider text-white uppercase">
                 DAILY CHALLENGES
               </span>
-              <span className="text-[11px] font-mono-num font-bold text-slate-300">
-                NEW IN {countdown}
-              </span>
+              <DailyChallengeCountdown />
             </div>
 
             <div className="space-y-2">
@@ -382,25 +406,78 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         </div>
 
         {/* Center Main Menu Card (Matching Screenshot 2 Center Panel, NO Public Matches!) */}
-        <div className="w-full max-w-[540px] my-auto rounded-[10px] border border-white/15 bg-[#181c23]/94 p-5 shadow-[0_24px_60px_rgba(0,0,0,0.68)] backdrop-blur-md pointer-events-auto">
+        <div className="menu-panel w-full max-w-[540px] my-auto rounded-[10px] border border-white/15 bg-[#181c23]/94 p-5 shadow-[0_24px_60px_rgba(0,0,0,0.68)] backdrop-blur-md pointer-events-auto">
           {wsError && (
             <div className="mb-3 rounded-[5px] border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-200">
               {wsError}
             </div>
           )}
 
-          {/* If not signed in, require Account Creation / Sign In */}
+          {/* Guest play is the quick path; accounts are optional for solo games. */}
           {!account ? (
             <div>
-              <div className="flex items-center justify-between border-b border-white/10 pb-3 mb-4">
+              <div className="mb-4 flex items-center justify-between border-b border-white/10 pb-3">
                 <div className="flex items-center gap-2">
-                  <Lock className="w-4 h-4 text-amber-400" />
+                  <Play className="w-4 h-4 fill-current text-emerald-400" />
                   <span className="font-display text-base font-extrabold tracking-wide text-white uppercase">
-                    Commander Account Required
+                    Ready to Play
                   </span>
                 </div>
                 <span className="text-[11px] font-bold text-slate-400 uppercase">
                   World 2064×1090
+                </span>
+              </div>
+
+              <form onSubmit={handleGuestSubmit} className="space-y-3">
+                <div>
+                  <label htmlFor="guest-username" className="mb-1 block text-[11px] font-extrabold uppercase tracking-wider text-slate-300">
+                    Choose a username
+                  </label>
+                  <input
+                    id="guest-username"
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={20}
+                    autoComplete="nickname"
+                    value={guestUsername}
+                    onChange={(e) => {
+                      setGuestUsername(e.target.value);
+                      setGuestError(null);
+                    }}
+                    placeholder="3–20 letters, numbers, or _"
+                    className="w-full rounded-[5px] border border-white/15 bg-[#101318] px-3 py-3 text-base font-semibold text-white placeholder-slate-500 focus:border-emerald-400 focus:outline-none"
+                  />
+                  {guestError && <p className="mt-1 text-xs text-rose-300">{guestError}</p>}
+                  <p className="mt-1.5 text-[11px] text-slate-400">No password or account needed. Guest games are solo and progress is not saved.</p>
+                </div>
+                <button
+                  type="submit"
+                  className="flex w-full items-center justify-center gap-2 rounded-[6px] border border-emerald-400/70 bg-emerald-700/70 py-3 text-sm font-extrabold tracking-wider text-white transition hover:bg-emerald-600/80"
+                >
+                  <Play className="h-4 w-4 fill-current" /> Play as Guest
+                </button>
+              </form>
+
+              <button
+                type="button"
+                onClick={() => setShowAccountForm((visible) => !visible)}
+                className="mt-3 w-full rounded-[5px] border border-white/10 bg-white/[0.03] px-3 py-2 text-xs font-semibold text-slate-400 transition hover:border-white/20 hover:text-slate-200"
+                aria-expanded={showAccountForm}
+              >
+                {showAccountForm ? 'Hide account options' : 'Have an account? Sign in · Create account'}
+              </button>
+
+              {showAccountForm && <div className="mt-4 border-t border-white/10 pt-4">
+              <div className="flex items-center justify-between border-b border-white/10 pb-3 mb-4">
+                <div className="flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-amber-400" />
+                  <span className="font-display text-base font-extrabold tracking-wide text-white uppercase">
+                    Saved Account
+                  </span>
+                </div>
+                <span className="text-[11px] font-bold text-slate-400 uppercase">
+                  Optional
                 </span>
               </div>
 
@@ -474,6 +551,23 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                   />
                 </div>
 
+                {authTab === 'register' && authUsername.trim().toLowerCase() === 'pumpkin' && (
+                  <div>
+                    <label className="block text-[11px] font-extrabold uppercase tracking-wider text-amber-300 mb-1">
+                      Owner Setup Key (Pumpkin only)
+                    </label>
+                    <input
+                      type="password"
+                      value={ownerSetupKey}
+                      onChange={(e) => setOwnerSetupKey(e.target.value)}
+                      autoComplete="off"
+                      placeholder="Paste the new key from your hosting settings"
+                      className="w-full rounded-[5px] border border-amber-400/30 bg-[#101318] px-3 py-2 text-sm font-semibold text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                    <p className="mt-1 text-[10px] text-slate-500">This key is checked once to claim the single owner account. Never share it.</p>
+                  </div>
+                )}
+
                 {authTab === 'register' && (
                   <>
                     <div>
@@ -532,6 +626,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     : 'SIGN IN & ENTER'}
                 </button>
               </form>
+              </div>}
             </div>
           ) : matchLobby ? (
             <div>
@@ -810,49 +905,57 @@ export const MainMenu: React.FC<MainMenuProps> = ({
 
       {/* Bottom Action Dock (Matching Screenshot 2, excluding Coming Soon / Inventory / Leaderboard) */}
       <div className="flex items-center justify-center gap-3 pt-2 pointer-events-auto">
-        <button
-          disabled={!account}
-          onClick={() => setModal('party')}
-          className="flex flex-col items-center justify-center w-[112px] h-[84px] rounded-[6px] border border-white/15 bg-[#1c2028]/95 hover:bg-[#252a34] disabled:opacity-45 disabled:pointer-events-none text-slate-100 transition-colors shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
-        >
-          <Users className="w-5 h-5 mb-2" />
-          <span className="text-[11px] font-extrabold tracking-wider">PARTY</span>
-        </button>
+        {account ? (
+          <>
+            <button
+              onClick={() => setModal('party')}
+              className="flex h-[84px] w-[112px] flex-col items-center justify-center rounded-[6px] border border-white/15 bg-[#1c2028]/95 text-slate-100 shadow-[0_8px_24px_rgba(0,0,0,0.45)] transition-colors hover:bg-[#252a34]"
+            >
+              <Users className="mb-2 h-5 w-5" />
+              <span className="text-[11px] font-extrabold tracking-wider">PARTY</span>
+            </button>
 
-        <button
-          disabled={!account}
-          onClick={() => setModal('invite')}
-          className="flex flex-col items-center justify-center w-[112px] h-[84px] rounded-[6px] border border-white/15 bg-[#1c2028]/95 hover:bg-[#252a34] disabled:opacity-45 disabled:pointer-events-none text-slate-100 transition-colors shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
-        >
-          <UserPlus className="w-5 h-5 mb-2" />
-          <span className="text-[11px] font-extrabold tracking-wider">INVITE</span>
-        </button>
+            <button
+              onClick={() => setModal('invite')}
+              className="flex h-[84px] w-[112px] flex-col items-center justify-center rounded-[6px] border border-white/15 bg-[#1c2028]/95 text-slate-100 shadow-[0_8px_24px_rgba(0,0,0,0.45)] transition-colors hover:bg-[#252a34]"
+            >
+              <UserPlus className="mb-2 h-5 w-5" />
+              <span className="text-[11px] font-extrabold tracking-wider">INVITE</span>
+            </button>
 
-        <button
-          disabled={!account}
-          onClick={() => setModal('shop')}
-          className="flex flex-col items-center justify-center w-[112px] h-[84px] rounded-[6px] border border-emerald-400/45 bg-[#154f2f] hover:bg-[#1a623b] disabled:opacity-45 disabled:pointer-events-none text-white transition-colors shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
-        >
-          <ShoppingBag className="w-5 h-5 mb-2" />
-          <span className="text-[11px] font-extrabold tracking-wider">SHOP</span>
-        </button>
+            <button
+              onClick={() => setModal('shop')}
+              className="flex h-[84px] w-[112px] flex-col items-center justify-center rounded-[6px] border border-emerald-400/45 bg-[#154f2f] text-white shadow-[0_8px_24px_rgba(0,0,0,0.45)] transition-colors hover:bg-[#1a623b]"
+            >
+              <ShoppingBag className="mb-2 h-5 w-5" />
+              <span className="text-[11px] font-extrabold tracking-wider">SHOP</span>
+            </button>
 
-        <button
-          disabled={!account}
-          onClick={() => setModal('rewards')}
-          className="flex flex-col items-center justify-center w-[112px] h-[84px] rounded-[6px] border border-white/15 bg-[#1c2028]/95 hover:bg-[#252a34] disabled:opacity-45 disabled:pointer-events-none text-slate-100 transition-colors shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
-        >
-          <Gift className="w-5 h-5 mb-2" />
-          <span className="text-[11px] font-extrabold tracking-wider">REWARDS</span>
-        </button>
+            <button
+              onClick={() => setModal('rewards')}
+              className="flex h-[84px] w-[112px] flex-col items-center justify-center rounded-[6px] border border-white/15 bg-[#1c2028]/95 text-slate-100 shadow-[0_8px_24px_rgba(0,0,0,0.45)] transition-colors hover:bg-[#252a34]"
+            >
+              <Gift className="mb-2 h-5 w-5" />
+              <span className="text-[11px] font-extrabold tracking-wider">REWARDS</span>
+            </button>
 
-        <button
-          onClick={() => setModal('settings')}
-          className="flex flex-col items-center justify-center w-[112px] h-[84px] rounded-[6px] border border-white/15 bg-[#1c2028]/95 hover:bg-[#252a34] text-slate-100 transition-colors shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
-        >
-          <Settings className="w-5 h-5 mb-2" />
-          <span className="text-[11px] font-extrabold tracking-wider">SETTINGS</span>
-        </button>
+            <button
+              onClick={() => setModal('settings')}
+              className="flex h-[84px] w-[112px] flex-col items-center justify-center rounded-[6px] border border-white/15 bg-[#1c2028]/95 text-slate-100 shadow-[0_8px_24px_rgba(0,0,0,0.45)] transition-colors hover:bg-[#252a34]"
+            >
+              <Settings className="mb-2 h-5 w-5" />
+              <span className="text-[11px] font-extrabold tracking-wider">SETTINGS</span>
+            </button>
+          </>
+        ) : (
+          <button
+            onClick={() => setModal('settings')}
+            className="flex items-center gap-2 rounded-md border border-white/15 bg-[#1c2028]/95 px-4 py-2 text-xs font-bold tracking-wide text-slate-200 shadow-lg transition-colors hover:bg-[#252a34]"
+          >
+            <Settings className="h-4 w-4" />
+            CONTROLS &amp; AUDIO
+          </button>
+        )}
       </div>
 
       {/* Full Armory Shop Modal */}
@@ -1199,6 +1302,22 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     <span>{muted ? 'Muted' : 'Enabled'}</span>
                   </button>
                 </div>
+                <label className="block rounded-lg bg-[#12151b] border border-white/10 p-3">
+                  <div className="flex items-center justify-between font-semibold text-slate-200">
+                    <span>Master Volume</span>
+                    <span className="font-mono-num text-slate-400">{Math.round(soundVolume * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    value={soundVolume}
+                    aria-label="Master volume"
+                    onChange={(event) => onChangeSoundVolume(Number(event.target.value))}
+                    className="mt-3 w-full cursor-pointer accent-amber-400"
+                  />
+                </label>
                 <div className="rounded-lg bg-[#12151b] border border-white/10 p-3 space-y-1.5 text-slate-300">
                   <div className="font-bold text-white mb-1">Controls</div>
                   <div>· <strong>Left Click</strong>: Attack / Expand / Launch Naval Ship</div>

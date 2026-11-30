@@ -308,7 +308,10 @@ export interface PlayerEntity {
   airportCount: number;
   allies: number[];
   underAttackBy?: string | null;
+  underAttackById?: number | null;
   underAttackUntilTick?: number;
+  underAttackX?: number;
+  underAttackY?: number;
   reinforcementsCooldownUntilTick?: number;
   conqueredBy?: string | null;
   conqueredAtTime?: string | null;
@@ -475,6 +478,7 @@ export interface UserAccountProfile {
   unlockedColors: string[];
   unlockedItems: ArmoryItemId[];
   challenges: DailyChallenge[];
+  isAdmin: boolean;
 }
 
 export function getStructureCost(
@@ -535,8 +539,12 @@ export function getStructureMaxLevel(type: StructureType): number {
       return 10;
     case 'port':
       return 10;
-    default:
-      return 1;
+    case 'defense':
+    case 'sam':
+    case 'silo':
+    case 'artillery':
+    case 'airport':
+      return 5;
   }
 }
 
@@ -548,8 +556,16 @@ export function getStructureUpgradeCost(type: StructureType, currentLevel: numbe
       return Math.round(40_000 + (currentLevel - 1) * 55_000);
     case 'port':
       return Math.round(35_000 + (currentLevel - 1) * 45_000);
-    default:
-      return 999_999_999;
+    case 'defense':
+      return Math.round(30_000 + (currentLevel - 1) * 38_000);
+    case 'sam':
+      return Math.round(65_000 + (currentLevel - 1) * 82_000);
+    case 'silo':
+      return Math.round(90_000 + (currentLevel - 1) * 110_000);
+    case 'artillery':
+      return Math.round(55_000 + (currentLevel - 1) * 70_000);
+    case 'airport':
+      return Math.round(50_000 + (currentLevel - 1) * 65_000);
   }
 }
 
@@ -570,6 +586,8 @@ export type ClientWsMessage =
   | { type: 'game:attack'; targetX: number; targetY: number; ratio: number }
   | { type: 'game:build'; item: BuildOrWeaponKey; x: number; y: number }
   | { type: 'game:upgrade_structure'; structureId: number }
+  | { type: 'game:upgrade_structures'; structureType: StructureType; targetLevel: number }
+  | { type: 'game:spread_structures'; structureType: StructureType }
   | { type: 'game:ally'; targetPlayerId: number }
   | { type: 'admin:action'; config: Partial<GameConfig> };
 

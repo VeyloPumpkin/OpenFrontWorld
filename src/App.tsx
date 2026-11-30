@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { soundEngine } from './audio/soundEngine';
 import { GameHUD } from './components/GameHUD';
 import { MainMenu } from './components/MainMenu';
 import { WorldCanvas } from './components/WorldCanvas';
-import { OpenFrontEngine } from './shared/gameEngine';
+import { HumanSeed, OpenFrontEngine } from './shared/gameEngine';
 import {
   ArmoryItemId,
   BUILD_CATALOG,
@@ -17,16 +17,32 @@ import {
   PartyState,
   PlayerEntity,
   ServerWsMessage,
+  StructureType,
   UserAccountProfile,
 } from './shared/types';
 import { DecodedWorldMap, decodeWorldMapBinary } from './shared/worldBinary';
 import { MAP_HEIGHT, MAP_WIDTH } from './shared/worldCatalog';
+
+const StableMainMenu = memo(MainMenu);
 
 const DEFAULT_CHALLENGES: DailyChallenge[] = [
   { id: 'c1', title: 'Play 2 matches', progress: 0, target: 2, rewardPlutonium: 1600, claimed: false },
   { id: 'c2', title: 'Hold 25% of the world', progress: 0, target: 25, rewardPlutonium: 2500, claimed: false },
   { id: 'c3', title: 'Annex 5 states or tribes', progress: 0, target: 5, rewardPlutonium: 2000, claimed: false },
 ];
+
+function readSavedSoundVolume(): number {
+  try {
+    const saved = window.localStorage.getItem('openfront.sound-volume');
+    if (saved !== null) {
+      const volume = Number(saved);
+      if (Number.isFinite(volume)) return Math.max(0, Math.min(1, volume));
+    }
+  } catch {
+    // Audio settings still work for this session when storage is unavailable.
+  }
+  return soundEngine.getVolume();
+}
 
 export default function App() {
   const [worldMap, setWorldMap] = useState<DecodedWorldMap | null>(null);
@@ -48,6 +64,7 @@ export default function App() {
 
   // Audio & UI state
   const [muted, setMuted] = useState(false);
+  const [soundVolume, setSoundVolume] = useState(readSavedSoundVolume);
   const [mode, setMode] = useState<'menu' | 'solo' | 'multiplayer'>('menu');
   const [attackRatio, setAttackRatio] = useState(0.25);
   const [activeBuildTool, setActiveBuildTool] = useState<BuildOrWeaponKey | null>(null);
@@ -68,6 +85,7 @@ export default function App() {
   // Solo Engine Ref
   const soloEngineRef = useRef<OpenFrontEngine | null>(null);
   const soloConfigRef = useRef<GameConfig | null>(null);
+  const soloSeedRef = useRef<HumanSeed | null>(null);
   const menuPreviewEngineRef = useRef<OpenFrontEngine | null>(null);
 
   // WebSocket & Party/Private Match State
@@ -88,6 +106,15 @@ export default function App() {
   modeRef.current = mode;
 
   const matchEndPaidRef = useRef(false);
+
+  useEffect(() => {
+    soundEngine.setVolume(soundVolume);
+    try {
+      window.localStorage.setItem('openfront.sound-volume', String(soundVolume));
+    } catch {
+      // Keep the selected volume in memory if storage is unavailable.
+    }
+  }, [soundVolume]);
 
   const applyAuthenticatedSession = useCallback((token: string, acct: UserAccountProfile) => {
     setAuthToken(token);
@@ -113,14 +140,14 @@ export default function App() {
   }, []);
 
   const handleRegister = useCallback(
-    async (username: string, password: string, color: string) => {
+    async (username: string, password: string, color: string, ownerSetupKey: string) => {
       setAuthLoading(true);
       setAuthError(null);
       try {
         const res = await fetch('/api/auth/register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, password, color }),
+          body: JSON.stringify({ username, password, color, ownerSetupKey }),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -554,19 +581,13 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mode]);
 
-  const startSoloMatch = useCallback(
-    (config: GameConfig) => {
-      if (!worldMap || !account) return;
+  const launchSoloGame = useCallback(
+    (config: GameConfig, seed: HumanSeed, countForAccount: boolean) => {
+      if (!worldMap) return;
       soloConfigRef.current = config;
+      soloSeedRef.current = seed;
       matchEndPaidRef.current = false;
-      const eng = new OpenFrontEngine(worldMap, config, [
-        {
-          clientId: account.id,
-          name: account.username,
-          color: playerColor,
-          unlockedItems: [...unlockedItems],
-        },
-      ]);
+      const eng = new OpenFrontEngine(worldMap, config, [seed]);
       soloEngineRef.current = eng;
       ownerGridRef.current = eng.ownerGrid;
       dirtyPixelsRef.current = [];
@@ -576,11 +597,47 @@ export default function App() {
       setActiveBuildTool(null);
       setFullRedrawSignal((n) => n + 1);
       setZoomSignal({ action: 'fit', nonce: Date.now() });
-      setChallenges((prev) =>
-        prev.map((c) => (c.id === 'c1' ? { ...c, progress: c.progress + 1 } : c))
-      );
+      if (countForAccount) {
+        setChallenges((prev) =>
+          prev.map((c) => (c.id === 'c1' ? { ...c, progress: c.progress + 1 } : c))
+        );
+      }
     },
-    [worldMap, account, playerColor, unlockedItems]
+    [worldMap]
+  );
+
+  const startSoloMatch = useCallback(
+    (config: GameConfig) => {
+      if (!account) return;
+      launchSoloGame(config, {
+        clientId: account.id,
+        name: account.username,
+        color: playerColor,
+        unlockedItems: [...unlockedItems],
+      }, true);
+    },
+    [account, playerColor, unlockedItems, launchSoloGame]
+  );
+
+  const startGuestMatch = useCallback(
+    (username: string, config: GameConfig) => {
+      launchSoloGame(config, {
+        clientId: `guest-${crypto.randomUUID()}`,
+        name: username,
+        color: playerColor,
+        unlockedItems: [],
+      }, false);
+    },
+    [launchSoloGame, playerColor]
+  );
+
+  const replaySoloMatch = useCallback(() => {
+    const seed = soloSeedRef.current;
+    const config = soloConfigRef.current;
+    if (!seed || !config) return;
+    const isAccountGame = Boolean(accountRef.current && accountRef.current.id === seed.clientId);
+    launchSoloGame(config, seed, isAccountGame);
+  }, [launchSoloGame]
   );
 
   const handleTriggerInstantWeapon = useCallback(
@@ -780,11 +837,52 @@ export default function App() {
     []
   );
 
-  const sendWs = (payload: object) => {
+  const sendWs = useCallback((payload: object) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify(payload));
     }
-  };
+  }, []);
+
+  const toggleMute = useCallback(() => {
+    setMuted((current) => {
+      const next = !current;
+      soundEngine.setMuted(next);
+      return next;
+    });
+  }, []);
+  const createParty = useCallback(() => sendWs({ type: 'party:create' }), [sendWs]);
+  const joinParty = useCallback((partyCode: string) => sendWs({ type: 'party:join', partyCode }), [sendWs]);
+  const leaveParty = useCallback(() => sendWs({ type: 'party:leave' }), [sendWs]);
+  const togglePartyReady = useCallback((ready: boolean) => sendWs({ type: 'party:ready', ready }), [sendWs]);
+  const createPrivateMatch = useCallback(
+    (config: GameConfig, fromParty: boolean) => sendWs({ type: 'match:create', config, fromParty }),
+    [sendWs]
+  );
+  const joinMatch = useCallback((matchCode: string) => sendWs({ type: 'match:join', matchCode }), [sendWs]);
+  const leaveMatch = useCallback(() => sendWs({ type: 'match:leave' }), [sendWs]);
+  const updateMatchConfig = useCallback(
+    (config: Partial<GameConfig>) => sendWs({ type: 'match:update_config', config }),
+    [sendWs]
+  );
+  const startPrivateMatch = useCallback(() => sendWs({ type: 'match:start' }), [sendWs]);
+
+  const upgradeStructures = useCallback((structureType: StructureType, targetLevel: number) => {
+    if (mode === 'solo' && soloEngineRef.current) {
+      soloEngineRef.current.upgradeStructuresToLevel(myPlayerId, structureType, targetLevel);
+      setSnapshot(soloEngineRef.current.getSnapshot());
+      return;
+    }
+    sendWs({ type: 'game:upgrade_structures', structureType, targetLevel });
+  }, [mode, myPlayerId, sendWs]);
+
+  const spreadStructures = useCallback((structureType: StructureType) => {
+    if (mode === 'solo' && soloEngineRef.current) {
+      soloEngineRef.current.spreadStructures(myPlayerId, structureType);
+      setSnapshot(soloEngineRef.current.getSnapshot());
+      return;
+    }
+    sendWs({ type: 'game:spread_structures', structureType });
+  }, [mode, myPlayerId, sendWs]);
 
   const myPlayer = snapshot?.players.find((p) => p.id === myPlayerId) || null;
 
@@ -813,7 +911,7 @@ export default function App() {
 
       {/* Main Menu Overlay (Matching Screenshot 2) */}
       {mode === 'menu' && (
-        <MainMenu
+        <StableMainMenu
           worldMap={worldMap}
           account={account}
           authError={authError}
@@ -838,23 +936,20 @@ export default function App() {
           wsConnected={wsConnected}
           wsError={wsError}
           muted={muted}
-          onToggleMute={() => {
-            const next = !muted;
-            setMuted(next);
-            soundEngine.setMuted(next);
-          }}
+          soundVolume={soundVolume}
+          onChangeSoundVolume={setSoundVolume}
+          onToggleMute={toggleMute}
           onPlaySolo={startSoloMatch}
-          onCreateParty={() => sendWs({ type: 'party:create' })}
-          onJoinParty={(partyCode) => sendWs({ type: 'party:join', partyCode })}
-          onLeaveParty={() => sendWs({ type: 'party:leave' })}
-          onTogglePartyReady={(ready) => sendWs({ type: 'party:ready', ready })}
-          onCreatePrivateMatch={(config, fromParty) =>
-            sendWs({ type: 'match:create', config, fromParty })
-          }
-          onJoinMatch={(matchCode) => sendWs({ type: 'match:join', matchCode })}
-          onLeaveMatch={() => sendWs({ type: 'match:leave' })}
-          onUpdateMatchConfig={(config) => sendWs({ type: 'match:update_config', config })}
-          onStartPrivateMatch={() => sendWs({ type: 'match:start' })}
+          onPlayGuest={startGuestMatch}
+          onCreateParty={createParty}
+          onJoinParty={joinParty}
+          onLeaveParty={leaveParty}
+          onTogglePartyReady={togglePartyReady}
+          onCreatePrivateMatch={createPrivateMatch}
+          onJoinMatch={joinMatch}
+          onLeaveMatch={leaveMatch}
+          onUpdateMatchConfig={updateMatchConfig}
+          onStartPrivateMatch={startPrivateMatch}
         />
       )}
 
@@ -902,12 +997,10 @@ export default function App() {
               sendWs({ type: 'game:ally', targetPlayerId });
             }
           }}
+          onUpgradeStructures={upgradeStructures}
+          onSpreadStructures={spreadStructures}
           onExitMatch={handleExitToMenu}
-          onPlayAgain={
-            mode === 'solo' && soloConfigRef.current
-              ? () => startSoloMatch(soloConfigRef.current!)
-              : undefined
-          }
+          onPlayAgain={mode === 'solo' && soloConfigRef.current ? replaySoloMatch : undefined}
         />
       )}
     </div>
