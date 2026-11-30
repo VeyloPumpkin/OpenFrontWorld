@@ -475,6 +475,7 @@ export interface UserAccountProfile {
   unlockedColors: string[];
   unlockedItems: ArmoryItemId[];
   challenges: DailyChallenge[];
+  isAdmin: boolean;
 }
 
 export function getStructureCost(

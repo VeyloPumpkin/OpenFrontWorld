@@ -36,7 +36,7 @@ interface MainMenuProps {
   account: UserAccountProfile | null;
   authError: string | null;
   authLoading: boolean;
-  onRegister: (username: string, password: string, color: string) => Promise<void>;
+  onRegister: (username: string, password: string, color: string, ownerSetupKey: string) => Promise<void>;
   onLogin: (username: string, password: string) => Promise<void>;
   onLogout: () => void;
   playerColor: string;
@@ -192,6 +192,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const [authUsername, setAuthUsername] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [authConfirmPassword, setAuthConfirmPassword] = useState('');
+  const [ownerSetupKey, setOwnerSetupKey] = useState('');
   const [authLocalError, setAuthLocalError] = useState<string | null>(null);
 
   // Solo / Host config state (Win percentage strictly 75%..99%)
@@ -218,7 +219,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         setAuthLocalError('Passwords do not match.');
         return;
       }
-      await onRegister(uname, authPassword, playerColor);
+      await onRegister(uname, authPassword, playerColor, ownerSetupKey);
     } else {
       await onLogin(uname, authPassword);
     }
@@ -473,6 +474,23 @@ export const MainMenu: React.FC<MainMenuProps> = ({
                     className="w-full rounded-[5px] border border-white/15 bg-[#101318] px-3 py-2 text-sm font-semibold text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
                   />
                 </div>
+
+                {authTab === 'register' && authUsername.trim().toLowerCase() === 'pumpkin' && (
+                  <div>
+                    <label className="block text-[11px] font-extrabold uppercase tracking-wider text-amber-300 mb-1">
+                      Owner Setup Key (Pumpkin only)
+                    </label>
+                    <input
+                      type="password"
+                      value={ownerSetupKey}
+                      onChange={(e) => setOwnerSetupKey(e.target.value)}
+                      autoComplete="off"
+                      placeholder="Paste the new key from your hosting settings"
+                      className="w-full rounded-[5px] border border-amber-400/30 bg-[#101318] px-3 py-2 text-sm font-semibold text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                    <p className="mt-1 text-[10px] text-slate-500">This key is checked once to claim the single owner account. Never share it.</p>
+                  </div>
+                )}
 
                 {authTab === 'register' && (
                   <>
