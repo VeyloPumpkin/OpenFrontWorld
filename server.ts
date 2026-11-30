@@ -3,6 +3,7 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { Pool } from 'pg';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -17,15 +18,15 @@ import {
   PartyState,
   ServerWsMessage,
   UserAccountProfile,
-  isAdminUsername,
 } from './src/shared/types';
 import { decodeWorldMapBinary, DecodedWorldMap } from './src/shared/worldBinary';
 import { HumanSeed, OpenFrontEngine } from './src/shared/gameEngine';
 
-const PORT = 3000;
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const ACCOUNT_DATA_DIR = path.resolve(process.cwd(), '.data');
-const ACCOUNT_FILE_PATH = path.resolve(ACCOUNT_DATA_DIR, 'accounts.json');
+const PORT = Number(process.env.PORT) || 3000;
+const SESSION_SECRET = process.env.SESSION_SECRET;
+if (!SESSION_SECRET) throw new Error('SESSION_SECRET must be configured in the hosting environment.');
+if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL must be configured in the hosting environment.');
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 5 });
 
 const PREMIUM_COLOR_PRICES: Record<string, number> = {
   '#eab308': 2500,
@@ -48,6 +49,7 @@ interface StoredAccount {
   unlockedItems: ArmoryItemId[];
   challenges: DailyChallenge[];
   createdAt: string;
+  isAdmin: boolean;
 }
 
 const DEFAULT_SERVER_CHALLENGES: DailyChallenge[] = [
@@ -156,51 +158,85 @@ function toPublicAccount(a: StoredAccount): UserAccountProfile {
     unlockedColors: a.unlockedColors,
     unlockedItems: a.unlockedItems,
     challenges: a.challenges,
+    isAdmin: a.isAdmin,
   };
 }
 
-function loadAccounts(): Map<string, StoredAccount> {
+async function loadAccounts(db: Pool): Promise<Map<string, StoredAccount>> {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS game_accounts (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      username_lower TEXT NOT NULL UNIQUE,
+      password_salt TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      color TEXT NOT NULL,
+      plutonium BIGINT NOT NULL DEFAULT 5000,
+      unlocked_colors JSONB NOT NULL DEFAULT '[]'::jsonb,
+      unlocked_items JSONB NOT NULL DEFAULT '[]'::jsonb,
+      challenges JSONB NOT NULL DEFAULT '[]'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      is_admin BOOLEAN NOT NULL DEFAULT FALSE
+    )
+  `);
+  const { rows } = await db.query('SELECT * FROM game_accounts');
   const map = new Map<string, StoredAccount>();
-  try {
-    if (!fs.existsSync(ACCOUNT_FILE_PATH)) return map;
-    const raw = fs.readFileSync(ACCOUNT_FILE_PATH, 'utf8');
-    const arr = JSON.parse(raw) as (StoredAccount & { coins?: number })[];
-    if (Array.isArray(arr)) {
-      for (const a of arr) {
-        if (a && a.id && a.usernameLower) {
-          const migratedChallenges = Array.isArray(a.challenges)
-            ? a.challenges.map((ch: any, idx: number) => ({
-                id: String(ch.id || `c${idx + 1}`),
-                title: String(ch.title || DEFAULT_SERVER_CHALLENGES[idx]?.title || 'Challenge'),
-                progress: Number(ch.progress || 0),
-                target: Number(ch.target || DEFAULT_SERVER_CHALLENGES[idx]?.target || 1),
-                rewardPlutonium: Number(
-                  ch.rewardPlutonium ?? ch.rewardCoins ?? DEFAULT_SERVER_CHALLENGES[idx]?.rewardPlutonium ?? 1600
-                ),
-                claimed: Boolean(ch.claimed),
-              }))
-            : DEFAULT_SERVER_CHALLENGES.map((c) => ({ ...c }));
-          map.set(a.id, {
-            ...a,
-            plutonium: typeof a.plutonium === 'number' ? a.plutonium : Number(a.coins ?? 3000),
-            unlockedColors: Array.isArray(a.unlockedColors) ? a.unlockedColors : [],
-            unlockedItems: Array.isArray(a.unlockedItems) ? a.unlockedItems : [],
-            challenges: migratedChallenges,
-          });
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('Failed to load accounts file, starting empty:', err);
+  for (const row of rows) {
+    const rawChallenges = Array.isArray(row.challenges) ? row.challenges : [];
+    const challenges = rawChallenges.map((ch: any, idx: number) => ({
+      id: String(ch.id || `c${idx + 1}`),
+      title: String(ch.title || DEFAULT_SERVER_CHALLENGES[idx]?.title || 'Challenge'),
+      progress: Number(ch.progress || 0),
+      target: Number(ch.target || DEFAULT_SERVER_CHALLENGES[idx]?.target || 1),
+      rewardPlutonium: Number(ch.rewardPlutonium ?? ch.rewardCoins ?? DEFAULT_SERVER_CHALLENGES[idx]?.rewardPlutonium ?? 1600),
+      claimed: Boolean(ch.claimed),
+    }));
+    map.set(row.id, {
+      id: row.id,
+      username: row.username,
+      usernameLower: row.username_lower,
+      passwordSalt: row.password_salt,
+      passwordHash: row.password_hash,
+      color: row.color,
+      plutonium: Number(row.plutonium),
+      unlockedColors: Array.isArray(row.unlocked_colors) ? row.unlocked_colors : [],
+      unlockedItems: Array.isArray(row.unlocked_items) ? row.unlocked_items : [],
+      challenges: challenges.length ? challenges : DEFAULT_SERVER_CHALLENGES.map((c) => ({ ...c })),
+      createdAt: new Date(row.created_at).toISOString(),
+      isAdmin: Boolean(row.is_admin),
+    });
   }
   return map;
 }
 
-function saveAccounts(map: Map<string, StoredAccount>): void {
-  fs.mkdirSync(ACCOUNT_DATA_DIR, { recursive: true });
-  const tmpPath = path.resolve(ACCOUNT_DATA_DIR, 'accounts.tmp.json');
-  fs.writeFileSync(tmpPath, JSON.stringify(Array.from(map.values()), null, 2), 'utf8');
-  fs.renameSync(tmpPath, ACCOUNT_FILE_PATH);
+async function saveAccounts(db: Pool, accounts: Map<string, StoredAccount>): Promise<void> {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    for (const a of accounts.values()) {
+      await client.query(
+        `INSERT INTO game_accounts
+          (id, username, username_lower, password_salt, password_hash, color, plutonium,
+           unlocked_colors, unlocked_items, challenges, created_at, is_admin)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12)
+         ON CONFLICT (id) DO UPDATE SET
+          username=EXCLUDED.username, username_lower=EXCLUDED.username_lower,
+          password_salt=EXCLUDED.password_salt, password_hash=EXCLUDED.password_hash,
+          color=EXCLUDED.color, plutonium=EXCLUDED.plutonium,
+          unlocked_colors=EXCLUDED.unlocked_colors, unlocked_items=EXCLUDED.unlocked_items,
+          challenges=EXCLUDED.challenges, is_admin=EXCLUDED.is_admin`,
+        [a.id, a.username, a.usernameLower, a.passwordSalt, a.passwordHash, a.color,
+         a.plutonium, JSON.stringify(a.unlockedColors), JSON.stringify(a.unlockedItems),
+         JSON.stringify(a.challenges), a.createdAt, a.isAdmin]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 function clampWinPct(val: unknown): number {
@@ -212,7 +248,7 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
 
-  const accountsById = loadAccounts();
+  const accountsById = await loadAccounts(pool);
   const accountIdByUsername = new Map<string, string>();
   for (const a of accountsById.values()) {
     accountIdByUsername.set(a.usernameLower, a.id);
@@ -239,7 +275,7 @@ async function startServer() {
     res.json({ ok: true, mapWidth: worldMap.width, mapHeight: worldMap.height });
   });
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const password = req.body?.password;
     const requestedColor = req.body?.color;
@@ -255,6 +291,21 @@ async function startServer() {
       return;
     }
     const usernameLower = rawUser.toLowerCase();
+    const isOwnerCandidate = usernameLower === 'pumpkin';
+    if (isOwnerCandidate) {
+      const configuredKey = process.env.OWNER_SETUP_KEY || '';
+      const suppliedKey = typeof req.body?.ownerSetupKey === 'string' ? req.body.ownerSetupKey : '';
+      const expected = Buffer.from(configuredKey);
+      const supplied = Buffer.from(suppliedKey);
+      if (!configuredKey || expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) {
+        res.status(403).json({ error: 'The Pumpkin owner account requires the valid owner setup key.' });
+        return;
+      }
+      if (Array.from(accountsById.values()).some((a) => a.isAdmin)) {
+        res.status(409).json({ error: 'The owner account has already been claimed.' });
+        return;
+      }
+    }
     if (accountIdByUsername.has(usernameLower)) {
       res.status(409).json({ error: 'That username is already taken. Choose another username.' });
       return;
@@ -273,11 +324,12 @@ async function startServer() {
       unlockedItems: [],
       challenges: DEFAULT_SERVER_CHALLENGES.map((c) => ({ ...c })),
       createdAt: new Date().toISOString(),
+      isAdmin: isOwnerCandidate,
     };
 
     accountsById.set(account.id, account);
     accountIdByUsername.set(account.usernameLower, account.id);
-    saveAccounts(accountsById);
+    await saveAccounts(pool, accountsById);
 
     const token = signSessionToken(account.id);
     res.status(201).json({ token, account: toPublicAccount(account) });
@@ -312,7 +364,7 @@ async function startServer() {
     res.json({ account: toPublicAccount(account) });
   });
 
-  app.patch('/api/auth/profile', (req, res) => {
+  app.patch('/api/auth/profile', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
       res.status(401).json({ error: 'Not authenticated.' });
@@ -339,11 +391,11 @@ async function startServer() {
       }
     }
 
-    saveAccounts(accountsById);
+    await saveAccounts(pool, accountsById);
     res.json({ account: toPublicAccount(account) });
   });
 
-  app.post('/api/shop/unlock', (req, res) => {
+  app.post('/api/shop/unlock', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
       res.status(401).json({ error: 'Not authenticated.' });
@@ -369,7 +421,7 @@ async function startServer() {
     res.json({ account: toPublicAccount(account) });
   });
 
-  app.post('/api/shop/unlock-color', (req, res) => {
+  app.post('/api/shop/unlock-color', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
       res.status(401).json({ error: 'Not authenticated.' });
@@ -398,7 +450,7 @@ async function startServer() {
     res.json({ account: toPublicAccount(account) });
   });
 
-  app.post('/api/challenges/claim', (req, res) => {
+  app.post('/api/challenges/claim', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
       res.status(401).json({ error: 'Not authenticated.' });
@@ -425,13 +477,13 @@ async function startServer() {
   });
 
   // Admin: permanently grant Plutonium and/or Armory shop items to an account by name
-  app.post('/api/admin/grant', (req, res) => {
+  app.post('/api/admin/grant', async (req, res) => {
     const admin = getAuthAccount(req);
     if (!admin) {
       res.status(401).json({ error: 'Not authenticated.' });
       return;
     }
-    if (!isAdminUsername(admin.username)) {
+    if (!admin.isAdmin) {
       res.status(403).json({ error: 'Admin access only.' });
       return;
     }
@@ -477,7 +529,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/account/match-payout', (req, res) => {
+  app.post('/api/account/match-payout', async (req, res) => {
     const account = getAuthAccount(req);
     if (!account) {
       res.status(401).json({ error: 'Not authenticated.' });
@@ -975,7 +1027,7 @@ async function startServer() {
         case 'admin:action': {
           if (!client.accountId || !client.matchCode) break;
           const acct = accountsById.get(client.accountId);
-          if (!acct || !isAdminUsername(acct.username)) break;
+          if (!acct || !acct.isAdmin) break;
           const match = matches.get(client.matchCode);
           if (!match || !match.engine) break;
           if (msg.config) {
@@ -1008,6 +1060,8 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   }
+
+  server.on('close', () => { void pool.end(); });
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`OpenFront World server running on http://0.0.0.0:${PORT}`);
