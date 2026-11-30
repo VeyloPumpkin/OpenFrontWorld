@@ -262,7 +262,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             >
               {muted ? <VolumeX className="w-3.5 h-3.5 text-rose-400" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
             </button>
-            {isAdminUsername(account?.username) && (
+            {account?.isAdmin === true && (
               <>
                 <div className="h-4 w-px bg-white/10" />
                 <button
