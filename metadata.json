@@ -1,0 +1,6 @@
+{
+  "name": "OpenFront World",
+  "description": "Real-time 2064x1090 world territory strategy .io game with all real-world states, 130 tribes, multiplayer parties, private match hosting, and live combat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
