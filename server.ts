@@ -23,8 +23,8 @@ import { decodeWorldMapBinary, DecodedWorldMap } from './src/shared/worldBinary'
 import { HumanSeed, OpenFrontEngine } from './src/shared/gameEngine';
 
 const PORT = Number(process.env.PORT) || 3000;
-const SESSION_SECRET = process.env.SESSION_SECRET;
-if (!SESSION_SECRET) throw new Error('SESSION_SECRET must be configured in the hosting environment.');
+const SESSION_SECRET: string = process.env.SESSION_SECRET ?? '';
+if (SESSION_SECRET.length === 0) throw new Error('SESSION_SECRET must be configured in the hosting environment.');
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL must be configured in the hosting environment.');
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 5 });
 
