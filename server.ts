@@ -24,39 +24,10 @@ import { decodeWorldMapBinary, DecodedWorldMap } from './src/shared/worldBinary'
 import { HumanSeed, OpenFrontEngine } from './src/shared/gameEngine';
 
 const PORT = Number(process.env.PORT) || 3000;
-<<<<<<< HEAD
-const IS_PRODUCTION = process.env.NODE_ENV === 'production';
-const HOST = IS_PRODUCTION ? '0.0.0.0' : '127.0.0.1';
-const LOCAL_DATA_DIR = path.resolve('.data');
-const LOCAL_ACCOUNTS_PATH = path.join(LOCAL_DATA_DIR, 'accounts.json');
-const LOCAL_SECRET_PATH = path.join(LOCAL_DATA_DIR, 'session-secret');
-fs.mkdirSync(LOCAL_DATA_DIR, { recursive: true });
-
-function getLocalSessionSecret(): string {
-  try {
-    return fs.readFileSync(LOCAL_SECRET_PATH, 'utf8').trim();
-  } catch {
-    const secret = crypto.randomBytes(48).toString('hex');
-    fs.writeFileSync(LOCAL_SECRET_PATH, secret, { flag: 'wx' });
-    return secret;
-  }
-}
-
-const SESSION_SECRET = process.env.SESSION_SECRET || (!IS_PRODUCTION ? getLocalSessionSecret() : '');
-if (SESSION_SECRET.length === 0) throw new Error('SESSION_SECRET must be configured in production.');
-if (IS_PRODUCTION && !process.env.DATABASE_URL) throw new Error('DATABASE_URL must be configured in production.');
-if (!IS_PRODUCTION && !process.env.OWNER_SETUP_KEY) {
-  process.env.OWNER_SETUP_KEY = 'local-owner-setup';
-}
-const pool: Pool | null = process.env.DATABASE_URL
-  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 5 })
-  : null;
-=======
 const SESSION_SECRET: string = process.env.SESSION_SECRET ?? '';
 if (SESSION_SECRET.length === 0) throw new Error('SESSION_SECRET must be configured in the hosting environment.');
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL must be configured in the hosting environment.');
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 5 });
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
 
 const PREMIUM_COLOR_PRICES: Record<string, number> = {
   '#eab308': 2500,
