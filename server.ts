@@ -163,20 +163,8 @@ function toPublicAccount(a: StoredAccount): UserAccountProfile {
   };
 }
 
-<<<<<<< HEAD
-async function loadAccounts(db: Pool | null): Promise<Map<string, StoredAccount>> {
-  if (!db) {
-    try {
-      const stored = JSON.parse(fs.readFileSync(LOCAL_ACCOUNTS_PATH, 'utf8')) as StoredAccount[];
-      return new Map(stored.map((account) => [account.id, account]));
-    } catch (error: any) {
-      if (error?.code !== 'ENOENT') throw error;
-      return new Map();
-    }
-  }
-=======
+
 async function loadAccounts(db: Pool): Promise<Map<string, StoredAccount>> {
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
   await db.query(`
     CREATE TABLE IF NOT EXISTS game_accounts (
       id TEXT PRIMARY KEY,
@@ -224,18 +212,8 @@ async function loadAccounts(db: Pool): Promise<Map<string, StoredAccount>> {
   return map;
 }
 
-<<<<<<< HEAD
-async function saveAccount(db: Pool | null, accounts: Map<string, StoredAccount>, a: StoredAccount): Promise<void> {
-  if (!db) {
-    accounts.set(a.id, a);
-    const tempPath = `${LOCAL_ACCOUNTS_PATH}.tmp`;
-    await fs.promises.writeFile(tempPath, JSON.stringify(Array.from(accounts.values()), null, 2), 'utf8');
-    await fs.promises.rename(tempPath, LOCAL_ACCOUNTS_PATH);
-    return;
-  }
-=======
+
 async function saveAccount(db: Pool, a: StoredAccount): Promise<void> {
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
   await db.query(
     `INSERT INTO game_accounts
       (id, username, username_lower, password_salt, password_hash, color, plutonium,
@@ -261,13 +239,7 @@ async function startServer() {
   app.use(express.json({ limit: '64kb' }));
 
   const accountsById = await loadAccounts(pool);
-<<<<<<< HEAD
-  if (!pool) {
-    console.log(`Using local JSON account storage (${LOCAL_ACCOUNTS_PATH})`);
-    console.log('Local owner setup key: local-owner-setup');
-  }
-=======
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
+
   const accountIdByUsername = new Map<string, string>();
   for (const a of accountsById.values()) {
     accountIdByUsername.set(a.usernameLower, a.id);
@@ -347,11 +319,8 @@ async function startServer() {
     };
 
     try {
-<<<<<<< HEAD
-      await saveAccount(pool, accountsById, account);
-=======
+
       await saveAccount(pool, account);
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
     } catch (error: any) {
       if (error?.code === '23505') {
         res.status(409).json({ error: 'That username or owner account has already been claimed.' });
@@ -422,11 +391,8 @@ async function startServer() {
       }
     }
 
-<<<<<<< HEAD
-    await saveAccount(pool, accountsById, account);
-=======
+
     await saveAccount(pool, account);
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
     res.json({ account: toPublicAccount(account) });
   });
 
@@ -452,11 +418,8 @@ async function startServer() {
     }
     account.plutonium -= item.plutoniumCost;
     account.unlockedItems.push(item.id);
-<<<<<<< HEAD
-    await saveAccount(pool, accountsById, account);
-=======
+
     await saveAccount(pool, account);
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
     res.json({ account: toPublicAccount(account) });
   });
 
@@ -474,11 +437,8 @@ async function startServer() {
     }
     if (account.unlockedColors.includes(colorHex)) {
       account.color = colorHex;
-<<<<<<< HEAD
-      await saveAccount(pool, accountsById, account);
-=======
+
       await saveAccount(pool, account);
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
       res.json({ account: toPublicAccount(account) });
       return;
     }
@@ -489,11 +449,8 @@ async function startServer() {
     account.plutonium -= price;
     account.unlockedColors.push(colorHex);
     account.color = colorHex;
-<<<<<<< HEAD
-    await saveAccount(pool, accountsById, account);
-=======
+
     await saveAccount(pool, account);
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
     res.json({ account: toPublicAccount(account) });
   });
 
@@ -519,11 +476,8 @@ async function startServer() {
     }
     ch.claimed = true;
     account.plutonium += ch.rewardPlutonium;
-<<<<<<< HEAD
-    await saveAccount(pool, accountsById, account);
-=======
+
     await saveAccount(pool, account);
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
     res.json({ account: toPublicAccount(account) });
   });
 
@@ -570,11 +524,8 @@ async function startServer() {
 
     target.plutonium = Math.min(50_000_000, target.plutonium + plutonium);
     target.unlockedItems.push(...grantedItems);
-<<<<<<< HEAD
-    await saveAccount(pool, accountsById, target);
-=======
+
     await saveAccount(pool, target);
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
 
     res.json({
       account: toPublicAccount(target),
@@ -597,11 +548,8 @@ async function startServer() {
     }
     const bounded = Math.min(8000, Math.floor(rawAmount));
     account.plutonium = Math.min(50_000_000, account.plutonium + bounded);
-<<<<<<< HEAD
-    await saveAccount(pool, accountsById, account);
-=======
+
     await saveAccount(pool, account);
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
     res.json({ account: toPublicAccount(account), awarded: bounded });
   });
 
@@ -1148,17 +1096,11 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-<<<<<<< HEAD
-  server.on('close', () => { if (pool) void pool.end(); });
 
-  server.listen(PORT, HOST, () => {
-    console.log(`OpenFront World server running on http://${HOST}:${PORT}`);
-=======
   server.on('close', () => { void pool.end(); });
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`OpenFront World server running on http://0.0.0.0:${PORT}`);
->>>>>>> 579ac6bfabed47dac9f22f43c745841a5275764e
   });
 }
 
